@@ -64,7 +64,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 6. Integration checks
 
-- [ ] 6.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-194-verify-auth-tokens --strict`. Then confirm:
+- [x] 6.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-194-verify-auth-tokens --strict`. Then confirm:
   - `openapi.yml` matches the `cargo run --bin generate_openapi` output with no diff
   - `grep -rn "mock:\|MOCK_AUTH\|MockTokenVerifier\|PartnerRepository" src tests` finds nothing
   - only the files listed in proposal.md (Impact) changed
