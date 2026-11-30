@@ -74,6 +74,7 @@ async fn service_with_events(
         },
         common::VISIBILITY_LEAD_DAYS,
         common::IDEMPOTENCY_KEY_TTL,
+        common::venue_client(common::NO_VENUE_SERVICE),
     )
 }
 

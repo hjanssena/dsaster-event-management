@@ -135,6 +135,30 @@ pub struct SalesWindowRequest {
     pub ends_at: RequestTime,
 }
 
+/// A zone price in `PUT /api/v1/events/{id}/venue`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZonePriceRequest {
+    /// Zone id in the venue's latest seat map.
+    #[schema(example = "z-floor")]
+    pub venue_zone_id: String,
+    /// Thousandths of a US dollar (`65000` = $65.00), greater than 0.
+    #[schema(example = 65000)]
+    pub price: i64,
+}
+
+/// Body of `PUT /api/v1/events/{id}/venue`. Zone names come from the seat map and
+/// cannot be sent.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetVenueRequest {
+    /// Venue in Venue Service.
+    pub venue_id: Uuid,
+    /// Prices for some or all zones. A zone left out keeps its price on the same
+    /// venue, or has none on a new venue. A zone listed twice takes its last price.
+    pub zones: Vec<ZonePriceRequest>,
+}
+
 // --- Query DTOs ---
 
 /// Query of the public list. A `status` parameter is ignored: the public list

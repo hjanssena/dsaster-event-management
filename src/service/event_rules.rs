@@ -49,7 +49,11 @@ pub struct DetailsChange {
     pub poster_url: Option<Option<String>>,
 }
 
+use crate::model::dtos::ZonePriceRequest;
+use crate::model::event_pricing_tier;
 pub use crate::repository::ZoneSummary;
+use crate::repository::{VenueWrites, ZoneInsert, ZoneUpdate};
+use crate::service::venue_client::SeatMap;
 
 impl From<DetailsChange> for crate::repository::EventUpdate {
     fn from(change: DetailsChange) -> Self {
@@ -333,6 +337,109 @@ pub fn check_schedulable(
         return Err(invalid("the sales window has already opened"));
     }
     Ok(())
+}
+
+/// Checks the zone prices of a venue save: each greater than 0. A zone listed
+/// more than once takes its last price; first-seen order is kept.
+pub fn validate_zone_prices(zones: &[ZonePriceRequest]) -> Result<Vec<(String, i64)>, AppError> {
+    let mut prices: Vec<(String, i64)> = Vec::new();
+    for zone in zones {
+        if zone.price <= 0 {
+            return Err(invalid(format!(
+                "The price of zone {} must be greater than 0",
+                zone.venue_zone_id
+            )));
+        }
+        match prices.iter_mut().find(|(id, _)| *id == zone.venue_zone_id) {
+            Some(existing) => existing.1 = zone.price,
+            None => prices.push((zone.venue_zone_id.clone(), zone.price)),
+        }
+    }
+    Ok(prices)
+}
+
+/// Plans a venue save from the latest seat map (ADR-001; contract, "Saving the
+/// venue"). On the same venue, zones are matched by `venue_zone_id`: kept zones
+/// take the request's price or keep theirs, zones gone from the map are
+/// soft-deleted, and new zones are added. A new venue replaces every zone.
+pub fn plan_venue_save(
+    current: &event::Model,
+    active: &[event_pricing_tier::Model],
+    venue_id: uuid::Uuid,
+    map: &SeatMap,
+    prices: &[(String, i64)],
+) -> Result<VenueWrites, AppError> {
+    let price_of = |zone_id: &str| {
+        prices
+            .iter()
+            .find(|(id, _)| id == zone_id)
+            .map(|(_, price)| *price)
+    };
+    if let Some((unknown, _)) = prices
+        .iter()
+        .find(|(id, _)| !map.zones.iter().any(|zone| zone.id == *id))
+    {
+        return Err(invalid(format!(
+            "Zone {unknown} is not in the venue's seat map"
+        )));
+    }
+
+    let mut writes = VenueWrites {
+        venue_id,
+        venue_map_version: map.version,
+        ..VenueWrites::default()
+    };
+    // Final price of every zone after the save, for the Scheduled check.
+    let mut final_prices: Vec<Option<i64>> = Vec::new();
+
+    if current.venue_id == Some(venue_id) {
+        for row in active {
+            match map.zones.iter().find(|zone| zone.id == row.venue_zone_id) {
+                Some(zone) => {
+                    let price = price_of(&zone.id);
+                    final_prices.push(price.or(row.price));
+                    writes.update.push(ZoneUpdate {
+                        id: row.id,
+                        name: zone.name.clone(),
+                        price,
+                    });
+                }
+                None => writes.soft_delete.push(row.id),
+            }
+        }
+        for zone in &map.zones {
+            if !active.iter().any(|row| row.venue_zone_id == zone.id) {
+                let price = price_of(&zone.id);
+                final_prices.push(price);
+                writes.insert.push(ZoneInsert {
+                    venue_zone_id: zone.id.clone(),
+                    name: zone.name.clone(),
+                    price,
+                });
+            }
+        }
+    } else {
+        writes.soft_delete = active.iter().map(|row| row.id).collect();
+        for zone in &map.zones {
+            let price = price_of(&zone.id);
+            final_prices.push(price);
+            writes.insert.push(ZoneInsert {
+                venue_zone_id: zone.id.clone(),
+                name: zone.name.clone(),
+                price,
+            });
+        }
+    }
+
+    if current.status == EventStatus::Scheduled {
+        if final_prices.is_empty() {
+            return Err(invalid("the venue has no zones to price"));
+        }
+        if final_prices.iter().any(Option::is_none) {
+            return Err(invalid("every zone needs a price"));
+        }
+    }
+    Ok(writes)
 }
 
 #[cfg(test)]
@@ -676,5 +783,221 @@ mod tests {
             message(check_schedulable(&event, zones, Utc::now())),
             "artist is required to schedule"
         );
+    }
+
+    // --- Venue saves ---
+
+    use crate::service::venue_client::MapZone;
+
+    fn map(version: i32, zones: &[(&str, &str)]) -> SeatMap {
+        SeatMap {
+            version,
+            zones: zones
+                .iter()
+                .map(|(id, name)| MapZone {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn row(event: &event::Model, zone_id: &str, price: Option<i64>) -> event_pricing_tier::Model {
+        let now = Utc::now();
+        event_pricing_tier::Model {
+            id: Uuid::new_v4(),
+            event_id: event.id,
+            venue_zone_id: zone_id.to_string(),
+            name: format!("Old {zone_id}"),
+            price,
+            currency: "USD".to_string(),
+            deleted_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn price(zone: &str, price: i64) -> ZonePriceRequest {
+        ZonePriceRequest {
+            venue_zone_id: zone.to_string(),
+            price,
+        }
+    }
+
+    const ZONES: [(&str, &str); 3] = [
+        ("z-floor", "Floor"),
+        ("z-balcony", "Balcony"),
+        ("z-box", "Box L"),
+    ];
+
+    #[test]
+    fn prices_must_be_positive_and_last_entry_wins() {
+        assert!(message(validate_zone_prices(&[price("z-floor", 0)])).contains("z-floor"));
+        assert!(message(validate_zone_prices(&[price("z-box", -5)])).contains("z-box"));
+        let prices = validate_zone_prices(&[
+            price("z-floor", 1000),
+            price("z-box", 500),
+            price("z-floor", 2000),
+        ])
+        .unwrap();
+        assert_eq!(
+            prices,
+            vec![("z-floor".to_string(), 2000), ("z-box".to_string(), 500)]
+        );
+    }
+
+    #[test]
+    fn first_venue_inserts_every_map_zone() {
+        let event = draft();
+        let venue = Uuid::new_v4();
+        let writes = plan_venue_save(
+            &event,
+            &[],
+            venue,
+            &map(2, &ZONES),
+            &[("z-floor".into(), 65000)],
+        )
+        .unwrap();
+        assert_eq!(writes.venue_id, venue);
+        assert_eq!(writes.venue_map_version, 2);
+        assert!(writes.soft_delete.is_empty() && writes.update.is_empty());
+        let inserted: Vec<(&str, &str, Option<i64>)> = writes
+            .insert
+            .iter()
+            .map(|z| (z.venue_zone_id.as_str(), z.name.as_str(), z.price))
+            .collect();
+        assert_eq!(
+            inserted,
+            vec![
+                ("z-floor", "Floor", Some(65000)),
+                ("z-balcony", "Balcony", None),
+                ("z-box", "Box L", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn same_venue_keeps_updates_removes_and_adds() {
+        let venue = Uuid::new_v4();
+        let event = event::Model {
+            venue_id: Some(venue),
+            venue_map_version: Some(1),
+            ..draft()
+        };
+        let floor = row(&event, "z-floor", Some(1000));
+        let balcony = row(&event, "z-balcony", Some(2000));
+        let gone = row(&event, "z-box", Some(3000));
+        let latest = map(
+            3,
+            &[
+                ("z-floor", "Pit"),
+                ("z-balcony", "Balcony"),
+                ("z-new", "New"),
+            ],
+        );
+        let writes = plan_venue_save(
+            &event,
+            &[floor.clone(), balcony.clone(), gone.clone()],
+            venue,
+            &latest,
+            &[("z-balcony".into(), 2500)],
+        )
+        .unwrap();
+        assert_eq!(writes.venue_map_version, 3);
+        assert_eq!(writes.soft_delete, vec![gone.id]);
+        assert_eq!(
+            writes.update,
+            vec![
+                ZoneUpdate {
+                    id: floor.id,
+                    name: "Pit".into(),
+                    price: None
+                },
+                ZoneUpdate {
+                    id: balcony.id,
+                    name: "Balcony".into(),
+                    price: Some(2500)
+                },
+            ]
+        );
+        assert_eq!(
+            writes.insert,
+            vec![ZoneInsert {
+                venue_zone_id: "z-new".into(),
+                name: "New".into(),
+                price: None
+            }]
+        );
+    }
+
+    #[test]
+    fn new_venue_replaces_every_zone() {
+        let event = event::Model {
+            venue_id: Some(Uuid::new_v4()),
+            venue_map_version: Some(1),
+            ..draft()
+        };
+        let old = row(&event, "z-floor", Some(1000));
+        let writes = plan_venue_save(
+            &event,
+            std::slice::from_ref(&old),
+            Uuid::new_v4(),
+            &map(1, &ZONES),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(writes.soft_delete, vec![old.id]);
+        assert!(writes.update.is_empty());
+        assert_eq!(writes.insert.len(), 3);
+        assert!(writes.insert.iter().all(|zone| zone.price.is_none()));
+    }
+
+    #[test]
+    fn zone_not_in_the_map_is_422() {
+        let result = plan_venue_save(
+            &draft(),
+            &[],
+            Uuid::new_v4(),
+            &map(1, &ZONES),
+            &[("z-vip".into(), 100)],
+        );
+        assert!(message(result).contains("z-vip"));
+    }
+
+    #[test]
+    fn scheduled_event_cannot_be_left_unpriced() {
+        let scheduled = event::Model {
+            status: EventStatus::Scheduled,
+            ..schedulable()
+        };
+        let result = plan_venue_save(
+            &scheduled,
+            &[],
+            Uuid::new_v4(),
+            &map(1, &ZONES),
+            &[("z-floor".into(), 100)],
+        );
+        assert_eq!(message(result), "every zone needs a price");
+
+        let all: Vec<(String, i64)> = ZONES.iter().map(|(id, _)| (id.to_string(), 100)).collect();
+        assert!(plan_venue_save(&scheduled, &[], Uuid::new_v4(), &map(1, &ZONES), &all).is_ok());
+
+        let empty = plan_venue_save(&scheduled, &[], Uuid::new_v4(), &map(1, &[]), &[]);
+        assert_eq!(message(empty), "the venue has no zones to price");
+    }
+
+    #[test]
+    fn scheduled_same_venue_counts_kept_prices() {
+        let venue = Uuid::new_v4();
+        let scheduled = event::Model {
+            status: EventStatus::Scheduled,
+            venue_id: Some(venue),
+            ..schedulable()
+        };
+        let rows: Vec<_> = ZONES
+            .iter()
+            .map(|(id, _)| row(&scheduled, id, Some(100)))
+            .collect();
+        assert!(plan_venue_save(&scheduled, &rows, venue, &map(2, &ZONES), &[]).is_ok());
     }
 }

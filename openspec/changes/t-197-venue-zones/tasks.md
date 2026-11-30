@@ -26,7 +26,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 3. Saving the venue
 
-- [ ] 3.1 Add `validate_zone_prices` and `plan_venue_save` to `event_rules.rs`, with unit tests for each branch: same venue, new venue, left out, removed, renamed, duplicate last wins, not in map, price ≤ 0, scheduled left unpriced (design §4).
+- [x] 3.1 Add `validate_zone_prices` and `plan_venue_save` to `event_rules.rs`, with unit tests for each branch: same venue, new venue, left out, removed, renamed, duplicate last wins, not in map, price ≤ 0, scheduled left unpriced (design §4).
   - Change `Decide` to receive the active zones, and add `EventUpdate.venue` with the zone writes (design §5).
   - Add `SetVenueRequest`, `EventService::set_venue` with the pre-read, and the `PUT /:id/venue` handler (design §6). Wire the venue client through `EventService::new`, `main.rs` and `tests/common`.
   - Update utoipa and regenerate `openapi.yml`.
