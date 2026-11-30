@@ -54,7 +54,7 @@ List endpoints SHALL use `EVENTS_PAGE_SIZE_DEFAULT` when `per_page` is omitted, 
 - **THEN** the response has `per_page` 50
 
 ### Requirement: Venue Service calls use the configured timeout
-Each call to Venue Service SHALL be limited to `VENUE_SERVICE_TIMEOUT_MS`.
+Each attempt of a call to Venue Service SHALL be limited to `VENUE_SERVICE_TIMEOUT_MS`, and to the time left before the incoming request's deadline when that is shorter.
 
 #### Scenario: Venue Service slower than the timeout
 - **WHEN** Venue Service takes longer than `VENUE_SERVICE_TIMEOUT_MS` to answer
