@@ -159,14 +159,23 @@ impl EventRepository for SeaOrmEventRepository {
 
     async fn list_by_organizer(
         &self,
-        _organizer_id: Uuid,
-        _status: Option<EventStatus>,
-        _page: u64,
-        _per_page: u64,
+        organizer_id: Uuid,
+        status: Option<EventStatus>,
+        page: u64,
+        per_page: u64,
     ) -> Result<Page<event::Model>, AppError> {
-        Ok(Page {
-            items: Vec::new(),
-            total_items: 0,
-        })
+        let mut query = event::Entity::find().filter(event::Column::OrganizerId.eq(organizer_id));
+        if let Some(status) = status {
+            query = query.filter(event::Column::Status.eq(status));
+        }
+        let total_items = query.clone().count(&self.db).await?;
+        let items = query
+            .order_by_desc(event::Column::UpdatedAt)
+            .order_by_desc(event::Column::Id)
+            .offset(offset(page, per_page))
+            .limit(per_page)
+            .all(&self.db)
+            .await?;
+        Ok(Page { items, total_items })
     }
 }

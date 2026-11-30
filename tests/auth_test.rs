@@ -28,6 +28,7 @@ use common::auth::{
     rejected_tokens, token_with_role, venue_owner_bearer, wrong_secret_token,
 };
 use common::db::TestDb;
+use common::fixtures::{draft, insert, published, scheduled};
 
 const MINE: &str = "/api/v1/events/mine";
 
@@ -175,6 +176,28 @@ async fn caller_unknown_to_event_service_is_accepted() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+// --- Caller identity comes only from the token -----------------------------------
+
+#[tokio::test]
+async fn own_list_belongs_to_the_token_subject() {
+    let db = TestDb::new().await;
+    let other = Uuid::new_v4();
+    let mine = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    insert(&db.conn, draft(other)).await;
+
+    let response = common::app(&db.conn)
+        .oneshot(get_request(
+            &format!("{MINE}?organizer_id={other}"),
+            Some(&organizer_bearer(ORGANIZER_ID)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_json(response).await;
+    assert_eq!(page["total_items"], 1);
+    assert_eq!(page["items"][0]["id"], mine.id.to_string());
+}
+
 // --- Organizer role required ---------------------------------------------------
 
 #[tokio::test]
@@ -196,6 +219,46 @@ async fn role_in_another_case_is_accepted() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+// --- Other organizers' events are hidden ----------------------------------------
+
+#[tokio::test]
+async fn reading_another_organizers_unpublished_event_is_404_like_a_missing_one() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let token = organizer_bearer(ORGANIZER_ID);
+
+    for theirs in [draft(Uuid::new_v4()), scheduled(Uuid::new_v4())] {
+        let theirs = insert(&db.conn, theirs).await;
+        let foreign = app
+            .clone()
+            .oneshot(get_request(
+                &format!("/api/v1/events/{}", theirs.id),
+                Some(&token),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(foreign).await["error"],
+            format!("Event with ID {} not found", theirs.id)
+        );
+    }
+
+    let missing_id = Uuid::new_v4();
+    let missing = app
+        .oneshot(get_request(
+            &format!("/api/v1/events/{missing_id}"),
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(missing).await["error"],
+        format!("Event with ID {missing_id} not found")
+    );
 }
 
 // --- Public endpoints treat bad tokens as anonymous ----------------------------
@@ -229,14 +292,29 @@ async fn assert_same_as_anonymous(app: &Router, uri: &str, expected_status: Stat
 #[tokio::test]
 async fn invalid_token_on_the_public_list_is_anonymous() {
     let db = TestDb::new().await;
+    insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    insert(&db.conn, draft(ORGANIZER_ID)).await;
     assert_same_as_anonymous(&common::app(&db.conn), "/api/v1/events", StatusCode::OK).await;
 }
 
 #[tokio::test]
 async fn invalid_token_on_an_event_read_is_anonymous() {
     let db = TestDb::new().await;
-    let uri = format!("/api/v1/events/{}", Uuid::new_v4());
-    assert_same_as_anonymous(&common::app(&db.conn), &uri, StatusCode::NOT_FOUND).await;
+    let app = common::app(&db.conn);
+    let shown = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let hidden = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    assert_same_as_anonymous(
+        &app,
+        &format!("/api/v1/events/{}", shown.id),
+        StatusCode::OK,
+    )
+    .await;
+    assert_same_as_anonymous(
+        &app,
+        &format!("/api/v1/events/{}", hidden.id),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 }
 
 async fn whoami(MaybeAuthenticated(caller): MaybeAuthenticated) -> String {

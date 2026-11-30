@@ -562,3 +562,101 @@ async fn legacy_create_and_edit_are_405() {
         );
     }
 }
+
+// ==================== Organizer's own list ====================
+
+#[tokio::test]
+async fn mine_lists_own_events_in_any_state_most_recently_updated_first() {
+    let db = TestDb::new().await;
+    let now = common::fixtures::now();
+    let mut oldest = draft(ORGANIZER_ID);
+    oldest.updated_at = now - chrono::Duration::hours(3);
+    let mut middle = scheduled(ORGANIZER_ID);
+    middle.updated_at = now - chrono::Duration::hours(2);
+    let mut newest = published(ORGANIZER_ID, 20);
+    newest.updated_at = now - chrono::Duration::hours(1);
+    let oldest = insert(&db.conn, oldest).await;
+    let middle = insert(&db.conn, middle).await;
+    let newest = insert(&db.conn, newest).await;
+    insert(&db.conn, draft(Uuid::new_v4())).await;
+    insert(&db.conn, published(Uuid::new_v4(), 21)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get_as(
+                "/api/v1/events/mine",
+                &organizer_bearer(ORGANIZER_ID),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ids(&page),
+        vec![
+            newest.id.to_string(),
+            middle.id.to_string(),
+            oldest.id.to_string()
+        ]
+    );
+    assert_eq!(page["total_items"], 3);
+
+    let mut keys: Vec<&str> = page["items"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "artist",
+            "event_starts_at",
+            "id",
+            "name",
+            "poster_url",
+            "published_at",
+            "sales_window",
+            "status",
+            "updated_at",
+            "venue_id",
+            "version",
+        ]
+    );
+    assert!(page["items"][2]["sales_window"].is_null());
+    assert!(page["items"][1]["published_at"].is_null());
+}
+
+#[tokio::test]
+async fn mine_filters_by_status() {
+    let db = TestDb::new().await;
+    let only_draft = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get_as(
+                "/api/v1/events/mine?status=Draft",
+                &organizer_bearer(ORGANIZER_ID),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ids(&page), vec![only_draft.id.to_string()]);
+}
+
+#[tokio::test]
+async fn mine_with_an_unknown_status_is_json_400() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get_as(
+            "/api/v1/events/mine?status=Published",
+            &organizer_bearer(ORGANIZER_ID),
+        ))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}

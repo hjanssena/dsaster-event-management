@@ -40,7 +40,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 3. Organizer list
 
-- [ ] 3.1 Implement `list_by_organizer`, `EventService::list_my_events`, `MyEventsQuery`, `MyEventSummaryDto` and the `GET /mine` handler (design §3–§5). This replaces 1.1's temporary handler. Update utoipa and regenerate `openapi.yml`.
+- [x] 3.1 Implement `list_by_organizer`, `EventService::list_my_events`, `MyEventsQuery`, `MyEventSummaryDto` and the `GET /mine` handler (design §3–§5). This replaces 1.1's temporary handler. Update utoipa and regenerate `openapi.yml`.
   - Verify with database tests for the "Organizer's own list" scenarios (any state, ordering, other organizers excluded, `status=Draft`, `status=Published` → `400`).
   - Rewrite `tests/auth_test.rs` against `GET /mine` and the owner read, one test per `authentication` scenario:
     - "Organizer endpoints require a verified HS256 token", including every `rejected_tokens()` case
