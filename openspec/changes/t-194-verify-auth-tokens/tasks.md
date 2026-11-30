@@ -54,7 +54,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 5. Developer token
 
-- [ ] 5.1 Add `src/bin/dev_token.rs` with `--sub`, `--role` and `--expires-in-seconds` (design §7). Replace the mock-token section of the Swagger description in `src/openapi.rs` with how to get a token from `dev_token` or Auth Service, and regenerate `openapi.yml`. Update the README environment section (no `MOCK_AUTH`, how to run `dev_token`).
+- [x] 5.1 Add `src/bin/dev_token.rs` with `--sub`, `--role` and `--expires-in-seconds` (design §7). Replace the mock-token section of the Swagger description in `src/openapi.rs` with how to get a token from `dev_token` or Auth Service, and regenerate `openapi.yml`. Update the README environment section (no `MOCK_AUTH`, how to run `dev_token`).
   - Verify with unit tests for "Developer token tool":
     - the default arguments produce a token that `Hs256TokenVerifier` with the same secret accepts as an organizer with `sub` `11111111-…`
     - `--role VENUE_OWNER` produces a token whose `Identity` is not an organizer

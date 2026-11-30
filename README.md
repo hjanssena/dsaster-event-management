@@ -22,10 +22,19 @@ The local development defaults in `.env.example` include:
 ```env
 SERVER_ADDR=0.0.0.0:3000
 DATABASE_URL=postgres://usuario:password@localhost:5432/event_store
-MOCK_AUTH=true
 MOCK_VENUE_SERVICE=true
 VENUE_SERVICE_URL=http://localhost:3001
+JWT_SECRET=local-dev-only-not-a-real-secret
 ```
+`JWT_SECRET` is required: the service refuses to start without it. In shared environments it must be the secret Auth Service signs tokens with.
+
+Organizer endpoints need an Auth Service token; there are no mock tokens. Locally, print one signed with your `JWT_SECRET`:
+```bash
+cargo run --bin dev_token                         # organizer 11111111-1111-1111-1111-111111111111, valid 8 h
+cargo run --bin dev_token -- --sub <uuid>         # another organizer
+cargo run --bin dev_token -- --role VENUE_OWNER   # a non-organizer, gets 403
+```
+Send it as `Authorization: Bearer <token>`, or paste it into **Authorize** in Swagger UI.
 See [.env.example](.env.example) and [ADR-006 / ADR-007 / ADR-008](docs/event-propagation/adrs-event-propagation.md) for all environment variables (including upcoming Event Propagation, Kafka, JWT, and resiliency settings).
 
 ### 3. Start the Database
