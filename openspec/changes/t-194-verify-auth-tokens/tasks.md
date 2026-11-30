@@ -47,7 +47,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 4. Schema
 
-- [ ] 4.1 Add `src/migration/m20261129_000001_drop_events_organizer_fk.rs`, register it in `src/migration/mod.rs`, and leave migrations `000001`/`000002` untouched (design §5).
+- [x] 4.1 Add `src/migration/m20261129_000001_drop_events_organizer_fk.rs`, register it in `src/migration/mod.rs`, and leave migrations `000001`/`000002` untouched (design §5).
   - Verify with a database test in `tests/auth_test.rs` on `TestDb`: insert an `events` row whose `organizer_id` is not in `partners` and confirm it succeeds; `fk_events_organizer_id` is absent from `pg_constraint`.
   - Verify the migration's `down` restores the constraint on an empty database.
   - Commit `feat(T-194): drop the events organizer foreign key`.
