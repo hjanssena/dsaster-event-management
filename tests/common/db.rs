@@ -33,6 +33,10 @@ const SQLSTATE_OBJECT_IN_USE: &str = "55006";
 
 static TEMPLATE: OnceCell<String> = OnceCell::const_new();
 
+/// Longest a dropped `TestDb` blocks its test while its database is dropped; past
+/// it, the drop finishes in the background (see `Drop for TestDb`).
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
+
 /// Reads the admin URL from a variable lookup, or explains how to provide it.
 pub fn admin_url_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match lookup(TEST_DATABASE_URL) {
@@ -261,12 +265,13 @@ impl Drop for TestDb {
         let conn = std::mem::replace(&mut self.conn, DatabaseConnection::Disconnected);
         drop(conn);
 
-        let result = std::thread::spawn(move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("cannot build cleanup runtime");
-            runtime.block_on(async move {
+            let result = runtime.block_on(async move {
                 let mut options = ConnectOptions::new(server_url);
                 options.max_connections(1).sqlx_logging(false);
                 let admin = Database::connect(options)
@@ -279,15 +284,25 @@ impl Drop for TestDb {
                 .await;
                 admin.close().await.ok();
                 dropped.map_err(|err| format!("{name}: {err}"))
-            })
-        })
-        .join();
+            });
+            let _ = done.send(result);
+        });
 
+        // Wait for the drop, but not forever. `Drop` blocks the test's runtime thread,
+        // and `DROP DATABASE` waits until every backend accepts a signal barrier,
+        // including one still logging in for a connection that this same blocked
+        // runtime would complete (another TestDb in the same task, e.g. `join!`).
+        // Waiting indefinitely deadlocks until Postgres's 60 s authentication_timeout
+        // kills that login. After CLEANUP_WAIT the runtime resumes, the login
+        // finishes, and the drop completes in the background.
         // Never panic in Drop: a second panic during unwinding aborts the test binary.
-        match result {
+        match finished.recv_timeout(CLEANUP_WAIT) {
             Ok(Ok(())) => {}
             Ok(Err(message)) => eprintln!("warning: test database not dropped: {message}"),
-            Err(_) => eprintln!("warning: test database cleanup thread panicked"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("warning: test database cleanup thread panicked")
+            }
         }
     }
 }
