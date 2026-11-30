@@ -106,9 +106,18 @@ async fn first_venue_snapshots_the_map() {
     let event = insert(&s.db.conn, draft(ORGANIZER_ID)).await;
     let venue = venue_with(&s.stub, 2, &FIXTURE_ZONES);
 
+    // One token, sent and then compared: a second token signed later can differ
+    // in `iat`/`exp`.
+    let token = organizer_bearer(ORGANIZER_ID);
     let (status, response) = send(
         &s.app,
-        put_venue(event.id, &body(venue, &[("z-floor", 65000)])),
+        json_request(
+            "PUT",
+            &format!("/api/v1/events/{}/venue", event.id),
+            Some(&token),
+            None,
+            &body(venue, &[("z-floor", 65000)]),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -124,7 +133,7 @@ async fn first_venue_snapshots_the_map() {
         ]
     );
     // The organizer's own token reached Venue Service.
-    let expected = organizer_bearer(ORGANIZER_ID);
+    let expected = token;
     assert!(
         s.stub
             .received()
