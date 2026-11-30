@@ -69,7 +69,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 6. Integration checks
 
-- [ ] 6.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-196-event-authoring --strict`. Confirm that `openapi.yml` matches `cargo run --bin generate_openapi` with no diff, and that only the files listed in proposal.md (Impact) changed.
+- [x] 6.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-196-event-authoring --strict`. Confirm that `openapi.yml` matches `cargo run --bin generate_openapi` with no diff, and that only the files listed in proposal.md (Impact) changed.
   - Start the service on an empty database. With a `dev_token` token, create a draft (and repeat it with the same key), patch it and set its window, and check the responses.
   - Record the results in `validation.md` and mark the tasks done.
   - Commit `chore(T-196): record authoring validation`.
