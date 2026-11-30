@@ -27,6 +27,114 @@ impl From<DateTime<Utc>> for RequestTime {
     }
 }
 
+// --- Request DTOs ---
+
+/// A field of a `PATCH` body: left out, sent as `null`, or sent with a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Patch<T> {
+    /// Not in the body: the field stays as it is.
+    #[default]
+    Absent,
+    /// `null`: the field is cleared.
+    Null,
+    /// A new value.
+    Value(T),
+}
+
+impl<T> Patch<T> {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Patch::Absent)
+    }
+}
+
+/// Used with `#[serde(default)]`: a missing field stays `Absent`, so this only
+/// sees fields that are present, and `null` becomes `Null`.
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(|value| match value {
+            Some(value) => Patch::Value(value),
+            None => Patch::Null,
+        })
+    }
+}
+
+/// Body of `POST /api/v1/events`. Only `name` is required; it is checked by the
+/// service so a missing name gets `422`. Any other field gets `400`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEventRequest {
+    /// Event name, 1–200 characters. Required.
+    #[schema(example = "Summer Night")]
+    pub name: Option<String>,
+    /// Headliner, 1–200 characters. Required to schedule.
+    pub artist: Option<String>,
+    /// Tour name, 1–200 characters.
+    pub tour: Option<String>,
+    /// Opening acts in billing order: at most 20, each 1–200 characters.
+    pub support_acts: Option<Vec<String>>,
+    /// When the show starts: RFC 3339 with an offset. Required to schedule.
+    #[schema(value_type = Option<String>, format = DateTime, example = "2099-07-15T20:00:00-06:00")]
+    pub event_starts_at: Option<RequestTime>,
+    /// When doors open: RFC 3339 with an offset, not later than `event_starts_at`.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub doors_open_at: Option<RequestTime>,
+    /// Free text, at most 5,000 characters.
+    pub description: Option<String>,
+    /// Absolute `https://` URL, at most 2,048 characters.
+    pub poster_url: Option<String>,
+}
+
+/// Body of `PATCH /api/v1/events/{id}`. Fields left out stay as they are; `null`
+/// clears an optional field. Any other field, including server-owned ones, gets `400`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchEventRequest {
+    /// Event name, 1–200 characters. Cannot be cleared.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub name: Patch<String>,
+    /// Headliner, 1–200 characters. Cannot be cleared on a `Scheduled` event.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub artist: Patch<String>,
+    /// Tour name, 1–200 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub tour: Patch<String>,
+    /// Opening acts in billing order: at most 20, each 1–200 characters. `null` clears them.
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub support_acts: Patch<Vec<String>>,
+    /// When the show starts: RFC 3339 with an offset. Cannot be cleared on a `Scheduled` event.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub event_starts_at: Patch<RequestTime>,
+    /// When doors open: RFC 3339 with an offset.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub doors_open_at: Patch<RequestTime>,
+    /// Free text, at most 5,000 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub description: Patch<String>,
+    /// Absolute `https://` URL, at most 2,048 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub poster_url: Patch<String>,
+}
+
+/// Body of `PUT /api/v1/events/{id}/sales-window`. Both times are required.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SalesWindowRequest {
+    /// When sales open: RFC 3339 with an offset, later than now.
+    #[schema(value_type = String, format = DateTime, example = "2099-07-01T10:00:00-06:00")]
+    pub starts_at: RequestTime,
+    /// When sales close: RFC 3339 with an offset, after `starts_at` and not after the show starts.
+    #[schema(value_type = String, format = DateTime, example = "2099-07-15T18:00:00-06:00")]
+    pub ends_at: RequestTime,
+}
+
 // --- Query DTOs ---
 
 /// Query of the public list. A `status` parameter is ignored: the public list
@@ -178,6 +286,35 @@ impl EventDto {
     }
 }
 
+/// A lifecycle message: the envelope stored in the outbox and sent to
+/// `events.lifecycle` (contract, "Message").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventMessage {
+    /// `EventPublished` or `EventUpdated`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Same as the Kafka key and `event.id`.
+    pub event_id: Uuid,
+    /// Same as `event.version`.
+    pub version: i32,
+    /// When the change was committed (UTC).
+    pub occurred_at: DateTime<Utc>,
+    /// The full event at that version.
+    pub event: EventDto,
+}
+
+impl EventMessage {
+    pub fn new(kind: &str, event: EventDto, occurred_at: DateTime<Utc>) -> Self {
+        EventMessage {
+            kind: kind.to_string(),
+            event_id: event.id,
+            version: event.version,
+            occurred_at,
+            event,
+        }
+    }
+}
+
 /// An item of the public list.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct EventSummaryDto {
@@ -292,5 +429,48 @@ impl<T> PaginatedResponseDto<T> {
             total_items,
             total_pages: total_items.div_ceil(per_page),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_tells_absent_null_and_value_apart() {
+        let body: PatchEventRequest =
+            serde_json::from_str(r#"{"artist": "Band", "tour": null}"#).unwrap();
+        assert_eq!(body.artist, Patch::Value("Band".to_string()));
+        assert_eq!(body.tour, Patch::Null);
+        assert_eq!(body.name, Patch::Absent);
+        assert!(body.description.is_absent());
+    }
+
+    #[test]
+    fn unknown_and_server_owned_fields_are_rejected() {
+        for body in [
+            r#"{"date": "2099-01-01T00:00:00Z"}"#,
+            r#"{"status": "Scheduled"}"#,
+            r#"{"organizer_id": "11111111-1111-1111-1111-111111111111"}"#,
+            r#"{"version": 2}"#,
+        ] {
+            let error = serde_json::from_str::<PatchEventRequest>(body).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{body}: {error}"
+            );
+            assert!(
+                serde_json::from_str::<CreateEventRequest>(body).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn sales_window_needs_both_times() {
+        assert!(
+            serde_json::from_str::<SalesWindowRequest>(r#"{"starts_at": "2099-01-01T00:00:00Z"}"#)
+                .is_err()
+        );
     }
 }

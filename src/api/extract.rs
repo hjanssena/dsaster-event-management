@@ -54,3 +54,34 @@ impl From<QueryRejection> for AppError {
         AppError::BadRequest(rejection.body_text())
     }
 }
+
+/// Name of the header that makes `POST /api/v1/events` safe to retry (ADR-008).
+pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+
+/// The `Idempotency-Key` header as a UUID. A missing or malformed key gets a JSON `400`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdempotencyKey(pub uuid::Uuid);
+
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let value = parts.headers.get(IDEMPOTENCY_KEY_HEADER).ok_or_else(|| {
+            AppError::BadRequest(format!("The {IDEMPOTENCY_KEY_HEADER} header is required"))
+        })?;
+        value
+            .to_str()
+            .ok()
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            .map(IdempotencyKey)
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "The {IDEMPOTENCY_KEY_HEADER} header must be a UUID"
+                ))
+            })
+    }
+}

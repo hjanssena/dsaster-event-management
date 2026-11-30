@@ -28,12 +28,23 @@ pub const PAGINATION: PaginationConfig = PaginationConfig {
     max_page_size: 100,
 };
 
+/// `EVENT_VISIBILITY_LEAD_DAYS` of the test router: the documented default.
+pub const VISIBILITY_LEAD_DAYS: u32 = 10;
+
+/// `IDEMPOTENCY_KEY_TTL_HOURS` of the test router: the documented default, 24 hours.
+pub const IDEMPOTENCY_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// The service's state on a test database, with the real repository and verifier.
 pub fn state_with(conn: DatabaseConnection, pagination: PaginationConfig) -> AppState {
     let repo = Arc::new(SeaOrmEventRepository::new(conn.clone()));
     AppState {
         db: conn,
-        event_service: Arc::new(EventService::new(repo, pagination)),
+        event_service: Arc::new(EventService::new(
+            repo,
+            pagination,
+            VISIBILITY_LEAD_DAYS,
+            IDEMPOTENCY_KEY_TTL,
+        )),
         token_verifier: auth::verifier(),
         ticket_db: None,
         search_db: None,
@@ -54,4 +65,70 @@ pub fn app_with(conn: &DatabaseConnection, pagination: PaginationConfig) -> Rout
             retry_after_seconds: 2,
         },
     )
+}
+
+/// Sends `request` through `app` and returns the status and the JSON body
+/// (`Null` when the body is empty).
+pub async fn send(
+    app: &Router,
+    request: axum::http::Request<axum::body::Body>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+/// A JSON request with an optional `Authorization` and `Idempotency-Key`.
+pub fn json_request(
+    method: &str,
+    uri: &str,
+    authorization: Option<&str>,
+    idempotency_key: Option<&str>,
+    body: &serde_json::Value,
+) -> axum::http::Request<axum::body::Body> {
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(value) = authorization {
+        builder = builder.header("authorization", value);
+    }
+    if let Some(key) = idempotency_key {
+        builder = builder.header("idempotency-key", key);
+    }
+    builder
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// `POST /api/v1/events` as an organizer, with a fresh `Idempotency-Key`.
+pub fn create_request(
+    authorization: &str,
+    body: &serde_json::Value,
+) -> axum::http::Request<axum::body::Body> {
+    json_request(
+        "POST",
+        "/api/v1/events",
+        Some(authorization),
+        Some(&uuid::Uuid::new_v4().to_string()),
+        body,
+    )
+}
+
+/// The number of events stored.
+pub async fn event_count(conn: &DatabaseConnection) -> u64 {
+    use sea_orm::{EntityTrait, PaginatorTrait};
+    eventManagement_api::model::event::Entity::find()
+        .count(conn)
+        .await
+        .unwrap()
 }

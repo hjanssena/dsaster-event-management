@@ -38,7 +38,12 @@ async fn main() {
     let repo = Arc::new(SeaOrmEventRepository::new(event_db.clone()));
 
     // Venue Service is not read until zones are priced (C2); its client stays unwired.
-    let event_service = Arc::new(EventService::new(repo, config.pagination));
+    let event_service = Arc::new(EventService::new(
+        repo,
+        config.pagination,
+        config.publish_job.visibility_lead_days,
+        config.idempotency.key_ttl,
+    ));
 
     // Auth Service tokens are verified locally with JWT_SECRET (ADR-007)
     let token_verifier: Arc<dyn TokenVerifier> =

@@ -30,6 +30,23 @@ use common::auth::{
 use common::db::TestDb;
 use common::fixtures::{draft, insert, published, scheduled};
 
+/// The organizer endpoints that change an existing event, as (method, path suffix, body).
+fn changes() -> Vec<(&'static str, &'static str, serde_json::Value)> {
+    let now = common::fixtures::now();
+    vec![
+        ("PATCH", "", serde_json::json!({"description": "Changed"})),
+        (
+            "PUT",
+            "/sales-window",
+            serde_json::json!({
+                "starts_at": (now + common::fixtures::days(1)).to_rfc3339(),
+                "ends_at": (now + common::fixtures::days(2)).to_rfc3339()
+            }),
+        ),
+        ("POST", "/schedule", serde_json::Value::Null),
+    ]
+}
+
 const MINE: &str = "/api/v1/events/mine";
 
 fn get_request(uri: &str, authorization: Option<&str>) -> Request<Body> {
@@ -198,6 +215,19 @@ async fn own_list_belongs_to_the_token_subject() {
     assert_eq!(page["items"][0]["id"], mine.id.to_string());
 }
 
+#[tokio::test]
+async fn created_event_belongs_to_the_token_subject() {
+    let db = TestDb::new().await;
+    let sub = Uuid::new_v4();
+    let (status, body) = common::send(
+        &common::app(&db.conn),
+        common::create_request(&organizer_bearer(sub), &serde_json::json!({"name": "Mine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["organizer_id"], sub.to_string());
+}
+
 // --- Organizer role required ---------------------------------------------------
 
 #[tokio::test]
@@ -208,6 +238,42 @@ async fn venue_owner_token_is_403_on_mine() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn venue_owner_cannot_create() {
+    let db = TestDb::new().await;
+    let (status, _) = common::send(
+        &common::app(&db.conn),
+        common::create_request(
+            &venue_owner_bearer(),
+            &serde_json::json!({"name": "Theirs"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(common::event_count(&db.conn).await, 0);
+}
+
+#[tokio::test]
+async fn venue_owner_cannot_change_events() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let event = insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    for (method, suffix, body) in changes() {
+        let (status, _) = common::send(
+            &app,
+            common::json_request(
+                method,
+                &format!("/api/v1/events/{}{suffix}", event.id),
+                Some(&venue_owner_bearer()),
+                None,
+                &body,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {suffix}");
+    }
 }
 
 #[tokio::test]
@@ -259,6 +325,30 @@ async fn reading_another_organizers_unpublished_event_is_404_like_a_missing_one(
         body_json(missing).await["error"],
         format!("Event with ID {missing_id} not found")
     );
+}
+
+#[tokio::test]
+async fn changing_another_organizers_event_is_404_like_a_missing_one() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let theirs = insert(&db.conn, scheduled(Uuid::new_v4())).await;
+    for (method, suffix, body) in changes() {
+        for id in [theirs.id, Uuid::new_v4()] {
+            let (status, response) = common::send(
+                &app,
+                common::json_request(
+                    method,
+                    &format!("/api/v1/events/{id}{suffix}"),
+                    Some(&organizer_bearer(ORGANIZER_ID)),
+                    None,
+                    &body,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {suffix}");
+            assert_eq!(response["error"], format!("Event with ID {id} not found"));
+        }
+    }
 }
 
 // --- Public endpoints treat bad tokens as anonymous ----------------------------

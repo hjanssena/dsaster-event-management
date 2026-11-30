@@ -29,9 +29,9 @@ src/
 │   ├── mod.rs     # build_router: routes + request guard + tracing + CORS (used by main.rs and tests)
 │   ├── extract.rs # ApiJson/ApiPath/ApiQuery: every rejection is a JSON 400 (ADR-010)
 │   └── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
-├── service/       # Business rules and validation. No HTTP types.
+├── service/       # Business rules and validation (event_rules.rs: field limits, C3/C4 checks). No HTTP types.
 ├── repository/    # Data access behind the EventRepository trait (SeaORM only, ADR-011)
-├── model/         # SeaORM entities (event, event_pricing_tier) and dtos.rs (contract payloads)
+├── model/         # SeaORM entities (event, event_pricing_tier, outbox, idempotency_key) and dtos.rs (contract payloads)
 ├── core/error.rs  # AppError → HTTP status + {"error": "..."} body
 ├── migration/     # SeaORM migrations, registered in migration/mod.rs
 ├── bin/generate_openapi.rs  # Writes openapi.yml
@@ -67,7 +67,7 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `VENUE_SERVICE_TOKEN` | unset | Read, not used yet (C2) | Bearer token sent to Venue Service on `GET /venues/{id}`; unset or blank sends none (never commit a real one) |
 | `JWT_SECRET` | required | Implemented (ADR-007) | `HS256` secret for local JWT verification, in every environment including local and tests. Shared with Auth Service in shared environments (never commit a real one) |
 | `TEST_DATABASE_URL` | required by tests | Planned (ADR-011) | Postgres server the tests create their databases on. Tests only, not read by `src/config.rs` |
-| `EVENT_VISIBILITY_LEAD_DAYS` | `10` | Read, not used yet (ADR-006) | Days before `sale_starts_at` when an event is published (C6) |
+| `EVENT_VISIBILITY_LEAD_DAYS` | `10` | Implemented (ADR-006) | Days before `sale_starts_at` when an event is published (C6) |
 | `EVENT_PUBLISH_JOB_INTERVAL_SECONDS` | `60` | Read, not used yet (ADR-006) | Scheduled publish job interval (ADR-003) |
 | `EVENT_PUBLISH_JOB_BATCH_SIZE` | `100` | Read, not used yet (ADR-006) | Events the publish job publishes per run (ADR-003) |
 | `OUTBOX_RELAY_INTERVAL_MS` | `1000` | Read, not used yet (ADR-006) | Outbox relay polling interval (ADR-004) |
@@ -88,7 +88,7 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `OUTBOX_RELAY_MAX_BACKOFF_MS` | `30000` | Read, not used yet (ADR-008) | Longest wait of the outbox relay after failures |
 | `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Implemented | Wait for a pooled database connection |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Implemented | Longest single SQL statement |
-| `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Read, not used yet (ADR-008) | Retention time for `Idempotency-Key` records |
+| `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
 
 ## Code conventions
 
@@ -123,6 +123,7 @@ Swagger UI is served at `/swagger-ui` and the JSON at `/api-docs/openapi.json`.
 - Time comes from real clocks: set times relative to now, and write a past `sale_starts_at` straight into the database to test a locked event.
 - API tests go in `tests/event_api_test.rs`. Build the real router on the test database with `common::app(&db.conn)` (or `common::app_with` for other page sizes), then send requests with `tower::ServiceExt::oneshot`.
 - Store test data with `tests/common/fixtures.rs`: `draft`, `scheduled`, `published(organizer, days_ahead)` and `started` build valid events, `insert` writes one, and `zone` writes a zone price (optionally soft-deleted). Change fields on the returned model for other states.
+- Authoring tests go in `tests/authoring_test.rs` (create, edit, sales window, scheduling, the lock), `tests/idempotency_test.rs` (`Idempotency-Key`) and `tests/publication_test.rs` (publication and outbox rows, read with SeaORM). Build requests with `common::json_request`/`common::create_request` and send them with `common::send`. Until zones can be saved through the API, give an event a venue and zones with `fixtures::insert` and `fixtures::zone`.
 - Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database. Schema guarantees (checks, unique indexes, the migration round trip) go in `tests/storage_test.rs`.
 - There is no in-memory repository: every event test runs on PostgreSQL.
 - Every new behavior and every error status code an endpoint can return needs a test.
