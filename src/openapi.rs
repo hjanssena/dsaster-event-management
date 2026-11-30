@@ -22,22 +22,18 @@ pub fn swagger_ui() -> SwaggerUi {
 
 ### Authenticate to create an event
 
-GET requests and the health check are public. **POST /api/v1/events** requires an organizer token.
+GET requests and the health check are public. **POST /api/v1/events** and **PATCH /api/v1/events/{id}** require an organizer token.
 
 1. Select **Authorize** at the top of this page.
 2. In the `bearer_auth` value, enter your token **without the `Bearer ` prefix**.
 3. Select **Authorize**, then **Close**. Swagger adds `Authorization: Bearer <token>` to protected requests.
 4. To switch accounts, open **Authorize**, select **Logout**, and enter another token.
 
-**Current development authentication:** this service accepts `mock:<partner UUID>` tokens. With the default `MOCK_AUTH=true`, use this organizer token:
+**Getting a token:** this service accepts only `HS256` tokens issued by Auth Service and signed with the shared `JWT_SECRET`. There is no login endpoint in this service. Either log in to Auth Service as an organizer and use its `accessToken`, or, locally, sign one with your `JWT_SECRET`:
 
-`mock:11111111-1111-1111-1111-111111111111`
+`cargo run --bin dev_token`
 
-To try a role rejection (HTTP 403), use the venue owner token:
-
-`mock:22222222-2222-2222-2222-222222222222`
-
-These are development tokens without signatures or expiration. There is no login endpoint in this service. When `MOCK_AUTH=false`, the verifier still expects a mock token, but the partner must exist in the database with the organizer role.
+It prints an organizer token for `11111111-1111-1111-1111-111111111111`, valid for 8 hours. To try a role rejection (HTTP 403), use `cargo run --bin dev_token -- --role VENUE_OWNER`. Add `--sub <uuid>` to act as another organizer.
 
 ### Create an event
 
@@ -65,9 +61,9 @@ Select **Schema** beside **Example Value** to read each request or response fiel
 ### Understand errors
 
 - **400:** check that the name and artist are nonempty and the event date is in the future. Malformed path or query values can also return 400.
-- **401:** authorize with a token in the expected format for an existing partner.
-- **403:** use a partner with the organizer role.
-- **404:** check that the requested event ID exists.
+- **401:** authorize with an unexpired token signed with this service's `JWT_SECRET`.
+- **403:** use a token whose role is `ORGANIZER`.
+- **404:** check that the requested event ID exists and, when editing, that your token's organizer owns it.
 - **422:** use a valid venue ID accepted by Venue Management.
 - **500:** the service could not complete the request; check the service logs.
 

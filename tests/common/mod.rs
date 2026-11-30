@@ -1,6 +1,7 @@
 //! Shared test helpers. Each test binary uses only part of them.
 #![allow(dead_code)]
 
+pub mod auth;
 pub mod db;
 
 use eventManagement_api::migration::{Migrator, MigratorTrait};

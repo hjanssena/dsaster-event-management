@@ -1,3 +1,5 @@
+mod common;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -17,11 +19,11 @@ use eventManagement_api::{
         EventConfirmationDto, EventMediaDto, EventPricingTierDto, EventResponseDto, EventSaleDto,
         EventScheduleDto, PaginatedEventSummaryResponse,
     },
-    repository::{
-        DEV_ORGANIZER_ID, DEV_VENUE_OWNER_ID, MockEventRepository, MockPartnerRepository,
-    },
-    service::{AuthService, EventService, MockTokenVerifier, MockVenueClient, VenueClient},
+    repository::MockEventRepository,
+    service::{EventService, MockVenueClient, VenueClient},
 };
+
+use common::auth::{ORGANIZER_ID, expired_token, organizer_bearer, venue_owner_bearer};
 
 fn create_test_app(
     mock_repo: Arc<MockEventRepository>,
@@ -35,14 +37,10 @@ fn create_test_app(
             max_page_size: 100,
         },
     ));
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(MockTokenVerifier::new()),
-        Arc::new(MockPartnerRepository::with_dev_partners()),
-    ));
     let state = AppState {
         db: sea_orm::DatabaseConnection::Disconnected,
         event_service: service,
-        auth_service,
+        token_verifier: common::auth::verifier(),
         ticket_db: None,
         search_db: None,
     };
@@ -56,8 +54,9 @@ fn create_test_app(
     )
 }
 
-fn bearer(partner_id: Uuid) -> String {
-    format!("Bearer {}", MockTokenVerifier::token_for(partner_id))
+/// A valid organizer token for `organizer_id`, signed with the test secret.
+fn bearer(organizer_id: Uuid) -> String {
+    organizer_bearer(organizer_id)
 }
 
 #[tokio::test]
@@ -353,7 +352,7 @@ async fn test_http_post_event_201_created() {
                 .method("POST")
                 .uri("/api/v1/events")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
                 .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                 .unwrap(),
         )
@@ -395,7 +394,7 @@ async fn test_http_post_event_alias_route() {
                 .method("POST")
                 .uri("/events")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
                 .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                 .unwrap(),
         )
@@ -426,7 +425,7 @@ async fn test_http_post_event_past_date_400() {
                 .method("POST")
                 .uri("/api/v1/events")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
                 .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                 .unwrap(),
         )
@@ -471,7 +470,7 @@ async fn test_http_post_event_venue_not_found_422() {
                 .method("POST")
                 .uri("/api/v1/events")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
                 .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                 .unwrap(),
         )
@@ -545,24 +544,7 @@ async fn test_http_post_event_invalid_token_401() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(error_message(response).await.contains("Invalid token"));
-}
-
-#[tokio::test]
-async fn test_http_post_event_unknown_partner_401() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
-
-    let response = app
-        .oneshot(post_event_request(
-            &valid_event_payload(),
-            Some(bearer(Uuid::new_v4())),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(error_message(response).await.contains("Partner not found"));
+    assert_eq!(error_message(response).await, "Invalid or expired token");
 }
 
 #[tokio::test]
@@ -573,7 +555,7 @@ async fn test_http_post_event_venue_owner_403() {
     let response = app
         .oneshot(post_event_request(
             &valid_event_payload(),
-            Some(bearer(DEV_VENUE_OWNER_ID)),
+            Some(venue_owner_bearer()),
         ))
         .await
         .unwrap();
@@ -596,7 +578,7 @@ async fn test_http_post_event_ignores_body_organizer_id() {
     payload["organizerId"] = serde_json::json!(Uuid::new_v4().to_string());
 
     let response = app
-        .oneshot(post_event_request(&payload, Some(bearer(DEV_ORGANIZER_ID))))
+        .oneshot(post_event_request(&payload, Some(bearer(ORGANIZER_ID))))
         .await
         .unwrap();
 
@@ -611,7 +593,7 @@ async fn test_http_post_event_ignores_body_organizer_id() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.organizer_id, DEV_ORGANIZER_ID);
+    assert_eq!(stored.organizer_id, ORGANIZER_ID);
 }
 
 fn patch_event_request(uri: &str, body: Body, authorization: Option<String>) -> Request<Body> {
@@ -668,7 +650,7 @@ async fn test_http_patch_event_200_ok_and_persists_state() {
     let venue_client = Arc::new(MockVenueClient::new_with_venues(HashSet::from([new_venue])));
 
     let event_id = Uuid::new_v4();
-    let original = create_owned_event(event_id, DEV_ORGANIZER_ID, old_venue, 1);
+    let original = create_owned_event(event_id, ORGANIZER_ID, old_venue, 1);
     mock_repo.insert(original.clone()).await;
 
     let app = create_test_app(mock_repo, venue_client);
@@ -685,7 +667,7 @@ async fn test_http_patch_event_200_ok_and_persists_state() {
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", event_id),
             Body::from(serde_json::to_vec(&payload).unwrap()),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -694,7 +676,7 @@ async fn test_http_patch_event_200_ok_and_persists_state() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let updated: EventResponseDto = serde_json::from_slice(&body).unwrap();
     assert_eq!(updated.id, original.id);
-    assert_eq!(updated.organizer_id, DEV_ORGANIZER_ID);
+    assert_eq!(updated.organizer_id, ORGANIZER_ID);
     assert_eq!(updated.status, "Scheduled");
     assert_eq!(updated.created_at, original.created_at);
     assert!(updated.updated_at > original.updated_at);
@@ -729,7 +711,7 @@ async fn test_http_patch_event_alias_route_200_ok() {
     mock_repo
         .insert(create_owned_event(
             event_id,
-            DEV_ORGANIZER_ID,
+            ORGANIZER_ID,
             Uuid::new_v4(),
             1,
         ))
@@ -742,7 +724,7 @@ async fn test_http_patch_event_alias_route_200_ok() {
         .oneshot(patch_event_request(
             &format!("/events/{}", event_id),
             Body::from(serde_json::to_vec(&payload).unwrap()),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -757,7 +739,7 @@ async fn test_http_patch_event_auth_401() {
     mock_repo
         .insert(create_owned_event(
             event_id,
-            DEV_ORGANIZER_ID,
+            ORGANIZER_ID,
             Uuid::new_v4(),
             1,
         ))
@@ -769,7 +751,7 @@ async fn test_http_patch_event_auth_401() {
         None,
         Some("Basic dXNlcjpwYXNz".to_string()),
         Some("Bearer invalid-token".to_string()),
-        Some(bearer(Uuid::new_v4())),
+        Some(format!("Bearer {}", expired_token(ORGANIZER_ID))),
     ] {
         let response = app
             .clone()
@@ -785,7 +767,7 @@ async fn test_http_patch_event_auth_401() {
 }
 
 #[tokio::test]
-async fn test_http_patch_event_ownership_and_role_403() {
+async fn test_http_patch_event_wrong_role_403_and_foreign_event_404() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let foreign_organizer_event_id = Uuid::new_v4();
     mock_repo
@@ -800,7 +782,7 @@ async fn test_http_patch_event_ownership_and_role_403() {
     mock_repo
         .insert(create_owned_event(
             owned_event_id,
-            DEV_ORGANIZER_ID,
+            ORGANIZER_ID,
             Uuid::new_v4(),
             1,
         ))
@@ -814,7 +796,7 @@ async fn test_http_patch_event_ownership_and_role_403() {
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", owned_event_id),
             Body::from(payload.clone()),
-            Some(bearer(DEV_VENUE_OWNER_ID)),
+            Some(venue_owner_bearer()),
         ))
         .await
         .unwrap();
@@ -824,11 +806,11 @@ async fn test_http_patch_event_ownership_and_role_403() {
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", foreign_organizer_event_id),
             Body::from(payload),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
-    assert_eq!(wrong_owner.status(), StatusCode::FORBIDDEN);
+    assert_eq!(wrong_owner.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -841,7 +823,7 @@ async fn test_http_patch_event_404_not_found() {
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", Uuid::new_v4()),
             Body::from(payload),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -856,7 +838,7 @@ async fn test_http_patch_event_rejects_server_owned_unknown_and_invalid_payloads
     mock_repo
         .insert(create_owned_event(
             event_id,
-            DEV_ORGANIZER_ID,
+            ORGANIZER_ID,
             Uuid::new_v4(),
             1,
         ))
@@ -884,7 +866,7 @@ async fn test_http_patch_event_rejects_server_owned_unknown_and_invalid_payloads
             .oneshot(patch_event_request(
                 &format!("/api/v1/events/{}", event_id),
                 Body::from(serde_json::to_vec(&payload).unwrap()),
-                Some(bearer(DEV_ORGANIZER_ID)),
+                Some(bearer(ORGANIZER_ID)),
             ))
             .await
             .unwrap();
@@ -896,7 +878,7 @@ async fn test_http_patch_event_rejects_server_owned_unknown_and_invalid_payloads
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", event_id),
             Body::from("{not-json"),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -906,7 +888,7 @@ async fn test_http_patch_event_rejects_server_owned_unknown_and_invalid_payloads
         .oneshot(patch_event_request(
             "/api/v1/events/not-a-uuid",
             Body::from(r#"{"name":"Test"}"#),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -922,7 +904,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
     ])));
 
     let event_id = Uuid::new_v4();
-    let multi = create_owned_event(event_id, DEV_ORGANIZER_ID, valid_venue, 2);
+    let multi = create_owned_event(event_id, ORGANIZER_ID, valid_venue, 2);
     let target_schedule_id = multi.schedules[0].id;
     let untouched_schedule_time = multi.schedules[1].starts_at;
     mock_repo.insert(multi).await;
@@ -937,7 +919,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
             Body::from(
                 serde_json::to_vec(&serde_json::json!({ "date": next_date.to_rfc3339() })).unwrap(),
             ),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -954,7 +936,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
                 }))
                 .unwrap(),
             ),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -970,7 +952,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
                 }))
                 .unwrap(),
             ),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -986,7 +968,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
                 }))
                 .unwrap(),
             ),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -1003,7 +985,7 @@ async fn test_http_patch_event_schedule_targeting_and_venue_422() {
 async fn test_http_patch_event_persistence_failure_500() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let event_id = Uuid::new_v4();
-    let original = create_owned_event(event_id, DEV_ORGANIZER_ID, Uuid::new_v4(), 1);
+    let original = create_owned_event(event_id, ORGANIZER_ID, Uuid::new_v4(), 1);
     mock_repo.insert(original.clone()).await;
     mock_repo.set_fail_next_update(true);
 
@@ -1013,7 +995,7 @@ async fn test_http_patch_event_persistence_failure_500() {
         .oneshot(patch_event_request(
             &format!("/api/v1/events/{}", event_id),
             Body::from(r#"{"name":"Rolled Back"}"#),
-            Some(bearer(DEV_ORGANIZER_ID)),
+            Some(bearer(ORGANIZER_ID)),
         ))
         .await
         .unwrap();
@@ -1078,7 +1060,7 @@ fn organizer_post(body: &str, content_type: Option<&str>) -> Request<Body> {
     let mut builder = Request::builder()
         .method("POST")
         .uri("/api/v1/events")
-        .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID));
+        .header(header::AUTHORIZATION, bearer(ORGANIZER_ID));
     if let Some(content_type) = content_type {
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
@@ -1187,7 +1169,7 @@ async fn test_http_post_date_as_number_is_json_400() {
 async fn test_http_patch_date_without_offset_is_json_422() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let mut event = create_sample_event(Uuid::new_v4(), "Show");
-    event.organizer_id = DEV_ORGANIZER_ID;
+    event.organizer_id = ORGANIZER_ID;
     let event_id = event.id;
     mock_repo.insert(event).await;
     let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
@@ -1198,7 +1180,7 @@ async fn test_http_patch_date_without_offset_is_json_422() {
                 .method("PATCH")
                 .uri(format!("/api/v1/events/{event_id}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
                 .body(Body::from(r#"{"date":"2099-12-01T10:00:00"}"#))
                 .unwrap(),
         )

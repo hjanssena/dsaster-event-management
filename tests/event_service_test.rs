@@ -11,9 +11,8 @@ use eventManagement_api::{
         CreateEventRequestDto, EventMediaDto, EventPaginationQueryDto, EventPricingTierDto,
         EventResponseDto, EventSaleDto, EventScheduleDto, RequestTime, UpdateEventRequestDto,
     },
-    model::partner::{self, PartnerRole},
     repository::MockEventRepository,
-    service::{EventService, MockVenueClient, request_time::parse_request_time},
+    service::{EventService, Identity, MockVenueClient, request_time::parse_request_time},
 };
 
 /// Page sizes passed explicitly, never relying on defaults (ADR-006).
@@ -24,13 +23,11 @@ fn pagination(default_page_size: u64, max_page_size: u64) -> PaginationConfig {
     }
 }
 
-fn create_partner(role: PartnerRole) -> partner::Model {
-    partner::Model {
+/// A caller as the verifier would build it from a token with this role.
+fn create_partner(role: &str) -> Identity {
+    Identity {
         id: Uuid::new_v4(),
-        username: format!("{:?}_test", role),
-        role,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        role: role.to_string(),
     }
 }
 
@@ -317,7 +314,7 @@ async fn test_create_event_success_minimal_fields() {
     let venue_id = Uuid::new_v4();
     let future_date = Utc::now() + Duration::days(30);
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let request = CreateEventRequestDto {
         name: "Arctic Monkeys Live".to_string(),
         artist: "Arctic Monkeys".to_string(),
@@ -354,7 +351,7 @@ async fn test_create_event_empty_name() {
     let venue_client = Arc::new(MockVenueClient::new_permissive());
     let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let request = CreateEventRequestDto {
         name: "   ".to_string(), // Inválido: solo espacios
         artist: "Coldplay".to_string(),
@@ -379,7 +376,7 @@ async fn test_create_event_empty_artist() {
     let venue_client = Arc::new(MockVenueClient::new_permissive());
     let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let request = CreateEventRequestDto {
         name: "Lollapalooza 2026".to_string(),
         artist: "".to_string(), // Inválido: vacío
@@ -404,7 +401,7 @@ async fn test_create_event_past_date() {
     let venue_client = Arc::new(MockVenueClient::new_permissive());
     let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let request = CreateEventRequestDto {
         name: "Concierto Antiguo".to_string(),
         artist: "The Beatles".to_string(),
@@ -435,7 +432,7 @@ async fn test_create_event_venue_not_found() {
     let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
 
     let unknown_venue = Uuid::new_v4();
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let request = CreateEventRequestDto {
         name: "Show en Recinto Desconocido".to_string(),
         artist: "Radiohead".to_string(),
@@ -462,7 +459,7 @@ async fn test_create_event_venue_owner_forbidden() {
     let venue_client = Arc::new(MockVenueClient::new_permissive());
     let service = EventService::new(mock_repo.clone(), venue_client, pagination(10, 100));
 
-    let venue_owner = create_partner(PartnerRole::VenueOwner);
+    let venue_owner = create_partner("VENUE_OWNER");
     let request = CreateEventRequestDto {
         name: "Evento de Venue Owner".to_string(),
         artist: "Artista".to_string(),
@@ -541,7 +538,7 @@ async fn test_update_event_full_success_preserves_server_fields() {
     let allowed = HashSet::from([new_venue]);
     let venue_client = Arc::new(MockVenueClient::new_with_venues(allowed));
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let event_id = Uuid::new_v4();
     let original = create_owned_event_with_schedules(event_id, organizer.id, old_venue, 1);
     mock_repo.insert(original.clone()).await;
@@ -583,7 +580,7 @@ async fn test_update_event_partial_metadata_skips_venue_verification() {
     let unverified_venue = Uuid::new_v4();
     let venue_client = Arc::new(MockVenueClient::new_with_venues(HashSet::new()));
 
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let event_id = Uuid::new_v4();
     let original = create_owned_event_with_schedules(event_id, organizer.id, unverified_venue, 1);
     mock_repo.insert(original.clone()).await;
@@ -628,13 +625,13 @@ async fn test_update_event_partial_metadata_skips_venue_verification() {
 }
 
 #[tokio::test]
-async fn test_update_event_role_and_ownership_forbidden() {
+async fn test_update_event_wrong_role_forbidden_and_foreign_event_not_found() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let venue_client = Arc::new(MockVenueClient::new_permissive());
 
-    let owner_organizer = create_partner(PartnerRole::Organizer);
-    let other_organizer = create_partner(PartnerRole::Organizer);
-    let venue_owner = create_partner(PartnerRole::VenueOwner);
+    let owner_organizer = create_partner("ORGANIZER");
+    let other_organizer = create_partner("ORGANIZER");
+    let venue_owner = create_partner("VENUE_OWNER");
     let event_id = Uuid::new_v4();
     let original =
         create_owned_event_with_schedules(event_id, owner_organizer.id, Uuid::new_v4(), 1);
@@ -659,7 +656,7 @@ async fn test_update_event_role_and_ownership_forbidden() {
         .update_event(event_id, request, &other_organizer)
         .await
         .unwrap_err();
-    assert!(matches!(err_owner, AppError::Forbidden(_)));
+    assert!(matches!(err_owner, AppError::NotFound(_)));
 
     let persisted = service.get_event_by_id(event_id).await.unwrap();
     assert_eq!(persisted.name, original.name);
@@ -669,7 +666,7 @@ async fn test_update_event_role_and_ownership_forbidden() {
 async fn test_update_event_not_found_and_validation_errors() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let event_id = Uuid::new_v4();
     let original = create_owned_event_with_schedules(event_id, organizer.id, Uuid::new_v4(), 1);
     mock_repo.insert(original).await;
@@ -750,7 +747,7 @@ async fn test_update_event_not_found_and_validation_errors() {
 async fn test_update_event_explicit_schedule_targeting() {
     let mock_repo = Arc::new(MockEventRepository::new());
     let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let multi_id = Uuid::new_v4();
     let multi_event = create_owned_event_with_schedules(multi_id, organizer.id, Uuid::new_v4(), 2);
     let target_schedule_id = multi_event.schedules[1].id;
@@ -839,7 +836,7 @@ async fn test_update_event_invalid_changed_venue_and_persistence_failure() {
     let venue_client = Arc::new(MockVenueClient::new_with_venues(HashSet::from([
         valid_venue,
     ])));
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let event_id = Uuid::new_v4();
     let original = create_owned_event_with_schedules(event_id, organizer.id, valid_venue, 1);
     mock_repo.insert(original.clone()).await;
@@ -944,7 +941,7 @@ async fn test_create_event_date_without_offset_is_422() {
     };
 
     let err = service
-        .create_event(request, &create_partner(PartnerRole::Organizer))
+        .create_event(request, &create_partner("ORGANIZER"))
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::UnprocessableEntity(_)), "{err:?}");
@@ -953,7 +950,7 @@ async fn test_create_event_date_without_offset_is_422() {
 #[tokio::test]
 async fn test_update_event_date_without_offset_is_422() {
     let mock_repo = Arc::new(MockEventRepository::new());
-    let organizer = create_partner(PartnerRole::Organizer);
+    let organizer = create_partner("ORGANIZER");
     let mut event = create_sample_event(Uuid::new_v4(), "Show", "Scheduled", Uuid::new_v4());
     event.organizer_id = organizer.id;
     let event_id = event.id;

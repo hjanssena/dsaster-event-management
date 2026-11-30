@@ -13,8 +13,7 @@ use std::time::Duration;
 pub struct AppConfig {
     pub database_url: String,
     pub server_addr: String,
-    /// Mock tokens and dev partners. Removed with the HS256 verifier (ADR-007).
-    pub mock_auth: bool,
+    pub auth: AuthConfig,
     pub http: HttpConfig,
     pub db: DbConfig,
     pub pagination: PaginationConfig,
@@ -25,6 +24,35 @@ pub struct AppConfig {
     pub outbox: OutboxConfig,
     pub kafka: KafkaConfig,
     pub idempotency: IdempotencyConfig,
+}
+
+/// Token verification (ADR-007).
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    /// `JWT_SECRET`: `HS256` secret shared with Auth Service. Required.
+    pub jwt_secret: JwtSecret,
+}
+
+/// The `HS256` secret. Its `Debug` output never shows the value, so logging the
+/// configuration cannot leak it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JwtSecret(String);
+
+impl JwtSecret {
+    pub fn new(secret: impl Into<String>) -> Self {
+        JwtSecret(secret.into())
+    }
+
+    /// The secret as the UTF-8 bytes Auth Service signs with.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Debug for JwtSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JwtSecret([redacted])")
+    }
 }
 
 /// Incoming HTTP requests (ADR-008).
@@ -225,6 +253,32 @@ impl<F: Fn(&str) -> Option<String>> Reader<F> {
     }
 }
 
+/// Reads only `JWT_SECRET` from the environment (and `.env`), for tools such as
+/// `dev_token` that need the secret without the rest of the configuration.
+pub fn jwt_secret_from_env() -> Result<JwtSecret, ConfigError> {
+    dotenvy::dotenv().ok();
+    jwt_secret_from_lookup(|name| env::var(name).ok())
+}
+
+/// Reads `JWT_SECRET` from any source of variables. Missing or blank is an error.
+pub fn jwt_secret_from_lookup<F>(lookup: F) -> Result<JwtSecret, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut r = Reader {
+        lookup,
+        problems: Vec::new(),
+    };
+    let secret = r.required_string("JWT_SECRET");
+    if r.problems.is_empty() {
+        Ok(JwtSecret(secret))
+    } else {
+        Err(ConfigError {
+            problems: r.problems,
+        })
+    }
+}
+
 impl AppConfig {
     /// Loads `.env` if present, reads the process environment and exits the
     /// process with every problem listed when the configuration is invalid.
@@ -252,7 +306,9 @@ impl AppConfig {
         let config = AppConfig {
             database_url: r.required_string("DATABASE_URL"),
             server_addr: r.string("SERVER_ADDR", "0.0.0.0:3000"),
-            mock_auth: r.flag("MOCK_AUTH", true),
+            auth: AuthConfig {
+                jwt_secret: JwtSecret(r.required_string("JWT_SECRET")),
+            },
             http: HttpConfig {
                 request_timeout: r.millis("HTTP_REQUEST_TIMEOUT_MS", 10_000),
                 retry_after_seconds: r.positive("HTTP_RETRY_AFTER_SECONDS", 2),
@@ -323,12 +379,78 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    const SECRET: &str = "config-test-secret";
+
+    /// Loads `vars` on top of a valid `JWT_SECRET`, which most tests don't care about.
     fn load(vars: &[(&str, &str)]) -> Result<AppConfig, ConfigError> {
+        let mut map: HashMap<String, String> =
+            HashMap::from([("JWT_SECRET".to_string(), SECRET.to_string())]);
+        map.extend(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        AppConfig::from_lookup(|name| map.get(name).cloned())
+    }
+
+    /// Loads exactly `vars`, with no `JWT_SECRET` unless given.
+    fn load_exact(vars: &[(&str, &str)]) -> Result<AppConfig, ConfigError> {
         let map: HashMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         AppConfig::from_lookup(|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn jwt_secret_is_read() {
+        let config = load(&[DB]).unwrap();
+        assert_eq!(config.auth.jwt_secret.as_bytes(), SECRET.as_bytes());
+    }
+
+    #[test]
+    fn missing_jwt_secret_is_named() {
+        let problems = load_exact(&[DB]).unwrap_err().problems;
+        assert_eq!(problems, vec!["JWT_SECRET is required".to_string()]);
+    }
+
+    #[test]
+    fn blank_jwt_secret_is_named() {
+        let problems = load_exact(&[DB, ("JWT_SECRET", "   ")])
+            .unwrap_err()
+            .problems;
+        assert_eq!(problems, vec!["JWT_SECRET is required".to_string()]);
+    }
+
+    #[test]
+    fn missing_jwt_secret_and_database_url_are_both_named() {
+        let problems = load_exact(&[]).unwrap_err().problems;
+        assert!(
+            problems.iter().any(|p| p.contains("DATABASE_URL")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("JWT_SECRET")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn debug_output_hides_jwt_secret() {
+        let config = load(&[DB]).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(SECRET), "{debug}");
+        assert!(debug.contains("JwtSecret([redacted])"), "{debug}");
+    }
+
+    #[test]
+    fn jwt_secret_alone_is_read_from_a_lookup() {
+        let secret =
+            jwt_secret_from_lookup(|name| (name == "JWT_SECRET").then(|| SECRET.to_string()))
+                .unwrap();
+        assert_eq!(secret.as_bytes(), SECRET.as_bytes());
+    }
+
+    #[test]
+    fn jwt_secret_alone_missing_is_named() {
+        let problems = jwt_secret_from_lookup(|_| None).unwrap_err().problems;
+        assert_eq!(problems, vec!["JWT_SECRET is required".to_string()]);
     }
 
     const DB: (&str, &str) = ("DATABASE_URL", "postgres://u:p@localhost/db");
@@ -352,7 +474,6 @@ mod tests {
         assert_eq!(config.venue.timeout, Duration::from_millis(2_000));
         assert_eq!(config.venue.base_url, "http://localhost:3001");
         assert!(config.venue.use_mock);
-        assert!(config.mock_auth);
         assert_eq!(config.retry.max_attempts, 3);
         assert_eq!(config.retry.base_delay, Duration::from_millis(100));
         assert_eq!(config.retry.max_delay, Duration::from_millis(2_000));
@@ -473,8 +594,7 @@ mod tests {
 
     #[test]
     fn flags_keep_current_parsing() {
-        let config = load(&[DB, ("MOCK_VENUE_SERVICE", "FALSE"), ("MOCK_AUTH", "0")]).unwrap();
+        let config = load(&[DB, ("MOCK_VENUE_SERVICE", "FALSE")]).unwrap();
         assert!(!config.venue.use_mock);
-        assert!(!config.mock_auth);
     }
 }

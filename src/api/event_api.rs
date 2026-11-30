@@ -2,7 +2,7 @@ use axum::{Json, Router, body::Bytes, extract::State, http::StatusCode, routing:
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::api::auth::AuthenticatedPartner;
+use crate::api::auth::Authenticated;
 use crate::api::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::core::error::AppError;
 #[allow(unused_imports)]
@@ -107,8 +107,8 @@ pub async fn get_events(
     responses(
         (status = 201, description = "Evento creado exitosamente", body = EventConfirmationDto),
         (status = 400, description = "Malformed request (invalid JSON, wrong type, missing field or Content-Type), empty name or artist, or a date that is not in the future", body = ErrorResponseDto),
-        (status = 401, description = "Token ausente o inválido, o partner inexistente", body = ErrorResponseDto),
-        (status = 403, description = "El partner autenticado no es organizador", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
         (status = 422, description = "Date without a timezone offset, or a venue that does not exist", body = ErrorResponseDto),
         (status = 500, description = "Error interno del servidor", body = ErrorResponseDto)
     ),
@@ -119,10 +119,10 @@ pub async fn get_events(
 )]
 pub async fn create_event(
     State(state): State<AppState>,
-    AuthenticatedPartner(partner): AuthenticatedPartner,
+    Authenticated(caller): Authenticated,
     ApiJson(payload): ApiJson<CreateEventRequestDto>,
 ) -> Result<(StatusCode, Json<EventConfirmationDto>), AppError> {
-    let confirmation = state.event_service.create_event(payload, &partner).await?;
+    let confirmation = state.event_service.create_event(payload, &caller).await?;
     Ok((StatusCode::CREATED, Json(confirmation)))
 }
 
@@ -136,9 +136,9 @@ pub async fn create_event(
     responses(
         (status = 200, description = "Updated event detail", body = EventResponseDto),
         (status = 400, description = "Invalid payload, server-owned field, empty text, past date, or missing schedule_id", body = ErrorResponseDto),
-        (status = 401, description = "Missing, invalid, or unknown partner bearer token", body = ErrorResponseDto),
-        (status = 403, description = "Authenticated partner is not the owning organizer", body = ErrorResponseDto),
-        (status = 404, description = "Event not found", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 404, description = "Event not found, or owned by another organizer", body = ErrorResponseDto),
         (status = 422, description = "Date without a timezone offset, or a target venue or schedule_id that is invalid or does not exist", body = ErrorResponseDto),
         (status = 500, description = "Internal server or persistence error", body = ErrorResponseDto)
     ),
@@ -149,14 +149,14 @@ pub async fn create_event(
 )]
 pub async fn update_event(
     State(state): State<AppState>,
-    AuthenticatedPartner(partner): AuthenticatedPartner,
+    Authenticated(caller): Authenticated,
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
 ) -> Result<Json<EventResponseDto>, AppError> {
     let payload = parse_update_event_payload(&body)?;
     let updated = state
         .event_service
-        .update_event(id, payload, &partner)
+        .update_event(id, payload, &caller)
         .await?;
     Ok(Json(updated))
 }

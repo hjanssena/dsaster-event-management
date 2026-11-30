@@ -7,11 +7,10 @@ use eventManagement_api::{
     config::AppConfig,
     db,
     migration::{Migrator, MigratorTrait},
-    repository::{
-        MockPartnerRepository, PartnerRepository, SeaOrmEventRepository, SeaOrmPartnerRepository,
-    },
+    repository::SeaOrmEventRepository,
     service::{
-        AuthService, EventService, HttpVenueClient, MockTokenVerifier, MockVenueClient, VenueClient,
+        EventService, Hs256TokenVerifier, HttpVenueClient, MockVenueClient, TokenVerifier,
+        VenueClient,
     },
 };
 
@@ -58,25 +57,14 @@ async fn main() {
 
     let event_service = Arc::new(EventService::new(repo, venue_client, config.pagination));
 
-    // Partners: en modo MOCK se precargan un organizador y un venue owner de desarrollo
-    let partner_repo: Arc<dyn PartnerRepository> = if config.mock_auth {
-        info!("Iniciando PartnerRepository en modo MOCK (partners de desarrollo en memoria)");
-        Arc::new(MockPartnerRepository::with_dev_partners())
-    } else {
-        Arc::new(SeaOrmPartnerRepository::new(event_db.clone()))
-    };
-
-    // Único verificador disponible hasta que el servicio de autenticación defina el JWT
-    info!("Iniciando TokenVerifier en modo MOCK (tokens `mock:<uuid>`)");
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(MockTokenVerifier::new()),
-        partner_repo,
-    ));
+    // Auth Service tokens are verified locally with JWT_SECRET (ADR-007)
+    let token_verifier: Arc<dyn TokenVerifier> =
+        Arc::new(Hs256TokenVerifier::new(&config.auth.jwt_secret));
 
     let state = AppState {
         db: event_db,
         event_service,
-        auth_service,
+        token_verifier,
         ticket_db: None,
         search_db: None,
     };

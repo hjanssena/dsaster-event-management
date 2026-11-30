@@ -17,7 +17,8 @@ pub mod service;
 pub struct AppState {
     pub db: DatabaseConnection,
     pub event_service: Arc<service::EventService>,
-    pub auth_service: Arc<service::AuthService>,
+    /// Verifies bearer tokens for the auth extractors (ADR-007).
+    pub token_verifier: Arc<dyn service::TokenVerifier>,
     pub ticket_db: Option<DatabaseConnection>,
     pub search_db: Option<DatabaseConnection>,
 }

@@ -8,10 +8,9 @@ use crate::model::dtos::{
     CreateEventRequestDto, EventConfirmationDto, EventPaginationQueryDto, EventResponseDto,
     EventScheduleDto, EventUpdateChanges, PaginatedEventSummaryResponse, UpdateEventRequestDto,
 };
-use crate::model::partner::{self, PartnerRole};
 use crate::repository::EventRepository;
-use crate::service::VenueClient;
 use crate::service::request_time::parse_request_time;
+use crate::service::{Identity, VenueClient};
 
 fn validate_non_empty_text(value: String, field_label: &str) -> Result<String, AppError> {
     let trimmed = value.trim();
@@ -113,10 +112,10 @@ impl EventService {
     pub async fn create_event(
         &self,
         dto: CreateEventRequestDto,
-        organizer: &partner::Model,
+        organizer: &Identity,
     ) -> Result<EventConfirmationDto, AppError> {
-        // 0. Solo los organizadores pueden registrar eventos (VE-07)
-        if organizer.role != PartnerRole::Organizer {
+        // 0. Only organizers can register events (ADR-007); the role comes from the token
+        if !organizer.is_organizer() {
             return Err(AppError::Forbidden(
                 "Only organizers can register events".to_string(),
             ));
@@ -169,29 +168,25 @@ impl EventService {
         &self,
         id: Uuid,
         dto: UpdateEventRequestDto,
-        organizer: &partner::Model,
+        organizer: &Identity,
     ) -> Result<EventResponseDto, AppError> {
-        if organizer.role != PartnerRole::Organizer {
+        if !organizer.is_organizer() {
             return Err(AppError::Forbidden(
                 "Only organizers can update events".to_string(),
             ));
         }
 
+        // Another organizer's event is answered like a missing one, so its existence
+        // is not revealed (ADR-007).
         let existing = match self.repo.find_by_id(id).await? {
-            Some(event) => event,
-            None => {
+            Some(event) if event.organizer_id == organizer.id => event,
+            _ => {
                 return Err(AppError::NotFound(format!(
                     "Event with ID {} not found",
                     id
                 )));
             }
         };
-
-        if existing.organizer_id != organizer.id {
-            return Err(AppError::Forbidden(
-                "Only the owning organizer can update this event".to_string(),
-            ));
-        }
 
         if dto.name.is_none()
             && dto.artist.is_none()
