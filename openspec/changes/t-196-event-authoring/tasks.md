@@ -59,7 +59,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 5. Docs
 
-- [ ] 5.1 Update the Swagger description in `src/openapi.rs` to walk through the authoring flow (create with `Idempotency-Key`, edit, sales window, schedule, the `409` lock) and regenerate `openapi.yml`.
+- [x] 5.1 Update the Swagger description in `src/openapi.rs` to walk through the authoring flow (create with `Idempotency-Key`, edit, sales window, schedule, the `409` lock) and regenerate `openapi.yml`.
   - Update AGENTS.md:
     - mark `EVENT_VISIBILITY_LEAD_DAYS` and `IDEMPOTENCY_KEY_TTL_HOURS` as Implemented
     - layout (`event_rules.rs`, the `outbox` and `idempotency_key` entities)
