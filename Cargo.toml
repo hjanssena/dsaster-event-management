@@ -34,3 +34,5 @@ jsonwebtoken = "9.3"
 sha2 = "0.10"
 # Full jitter for retries of outgoing calls (ADR-008); already built by sqlx
 rand = "0.8"
+# Idempotent Kafka producer for the outbox relay (ADR-008); vendored librdkafka, needs cmake and a C++ compiler
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "libz", "tokio"] }

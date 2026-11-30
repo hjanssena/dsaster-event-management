@@ -15,7 +15,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 2. Kafka producer and development broker
 
-- [ ] 2.1 Add `rdkafka` 0.40 (`cmake-build`, `tokio`, default features off except `libz`) and `src/service/event_publisher.rs` with `EventPublisher`, `KafkaPublisher` and `client_config` (design §1).
+- [x] 2.1 Add `rdkafka` 0.40 (`cmake-build`, `tokio`, default features off except `libz`) and `src/service/event_publisher.rs` with `EventPublisher`, `KafkaPublisher` and `client_config` (design §1).
   - Add the `kafka` service to `docker-compose.yml`, with `KAFKA_BROKERS` on `event-api` (design §4).
   - Add `cmake g++ make` to the Dockerfile builder stage.
   - Add the Kafka service and `TEST_KAFKA_BROKERS` to the CI `test` job.
