@@ -10,8 +10,8 @@ Define how Event Service identifies the caller of a request from an Auth Service
 Organizer endpoints SHALL accept only an `Authorization: Bearer <token>` header whose token is a JWT signed with `HS256` and `JWT_SECRET`, with an unexpired `exp`, a UUID `sub` and a string `role`. Any other request SHALL get `401` with a JSON error body that does not say which check failed. No other algorithm SHALL be accepted.
 
 #### Scenario: Valid organizer token
-- **WHEN** `POST /api/v1/events` is called with a valid request body and an `HS256` token signed with `JWT_SECRET`, `role` `ORGANIZER`, a UUID `sub` and an `exp` in the future
-- **THEN** the event is created
+- **WHEN** `GET /api/v1/events/mine` is called with an `HS256` token signed with `JWT_SECRET`, `role` `ORGANIZER`, a UUID `sub` and an `exp` in the future
+- **THEN** the response is `200` with the caller's events
 
 #### Scenario: Missing or non-bearer authorization
 - **WHEN** an organizer endpoint is called without an `Authorization` header, or with a scheme other than `Bearer`, or with an empty token
@@ -55,30 +55,16 @@ Event Service SHALL verify tokens with `JWT_SECRET` alone. It SHALL NOT call Aut
 - **WHEN** an organizer endpoint is called with a valid organizer token whose `sub` Event Service has never seen, and no Auth Service is reachable
 - **THEN** the token is accepted
 
-### Requirement: Identity comes only from the token
-The organizer acting on a request SHALL be the verified token's `sub`. Event Service SHALL NOT take the organizer's identity from the request body, query string or any other header.
-
-#### Scenario: Created event belongs to the token's subject
-- **WHEN** an organizer with token `sub` `S` creates an event
-- **THEN** the stored event's `organizer_id` is `S`
-
 ### Requirement: Organizer role required
 Organizer endpoints SHALL require the verified token's `role` to equal `ORGANIZER`, compared without case. A valid token with any other role SHALL get `403`, and the request SHALL change nothing.
 
 #### Scenario: Venue owner token
-- **WHEN** `POST /api/v1/events` or `PATCH /api/v1/events/{id}` is called with a valid token whose `role` is `VENUE_OWNER`
-- **THEN** the response is `403` and no event is created or changed
+- **WHEN** `GET /api/v1/events/mine` is called with a valid token whose `role` is `VENUE_OWNER`
+- **THEN** the response is `403`
 
 #### Scenario: Role in another case
-- **WHEN** `POST /api/v1/events` is called with a valid token whose `role` is `organizer`
-- **THEN** the event is created
-
-### Requirement: Another organizer's event is not found
-An organizer endpoint that acts on an event the caller does not own SHALL answer `404`, the same as for an event that does not exist, and SHALL leave the event unchanged. This keeps another organizer's event from being revealed.
-
-#### Scenario: Editing another organizer's event
-- **WHEN** an organizer with a valid token calls `PATCH /api/v1/events/{id}` on an event whose `organizer_id` is a different organizer
-- **THEN** the response is `404` and the event is unchanged
+- **WHEN** `GET /api/v1/events/mine` is called with a valid token whose `role` is `organizer`
+- **THEN** the response is `200`
 
 ### Requirement: Public endpoints treat bad tokens as anonymous
 Public endpoints SHALL never answer `401` or `403`. A missing, malformed, expired or wrongly signed token, or one with any role, SHALL be treated as an anonymous caller.
@@ -126,3 +112,17 @@ The project SHALL provide a command that signs a token with the local `JWT_SECRE
 #### Scenario: Developer token without a secret
 - **WHEN** a developer runs the command without `JWT_SECRET`
 - **THEN** it exits with an error that names `JWT_SECRET` and prints no token
+
+### Requirement: Caller identity comes only from the token
+The organizer acting on a request SHALL be the verified token's `sub`. Event Service SHALL NOT take the organizer's identity from the request body, query string or any other header.
+
+#### Scenario: Own list belongs to the token's subject
+- **WHEN** an organizer with token `sub` `S` calls `GET /api/v1/events/mine?organizer_id=<another organizer>`
+- **THEN** the response lists only events whose `organizer_id` is `S`
+
+### Requirement: Other organizers' events are hidden
+An endpoint that reads an unpublished event, or acts on any event, that the caller does not own SHALL answer `404`, the same as for an event that does not exist, and SHALL leave the event unchanged. This keeps another organizer's event from being revealed.
+
+#### Scenario: Reading another organizer's unpublished event
+- **WHEN** an organizer with a valid token calls `GET /api/v1/events/{id}` on an unpublished event whose `organizer_id` is a different organizer
+- **THEN** the response is `404` with the same body as for an id that does not exist

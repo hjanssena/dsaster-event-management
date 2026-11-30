@@ -1,6 +1,6 @@
 # Validation: T-195 target data model and read endpoints
 
-Run on 2026-11-30 on branch `feat_T-195_target_schema_reads`, against PostgreSQL 15 in a local container (`TEST_DATABASE_URL=postgres://usuario:password@localhost:55433/postgres`).
+Run on 2026-11-29 on branch `feat_T-195_target_schema_reads`, against PostgreSQL 15 in a local container (`TEST_DATABASE_URL=postgres://usuario:password@localhost:55433/postgres`).
 
 | Check | Result |
 |---|---|
