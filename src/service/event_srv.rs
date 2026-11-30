@@ -7,7 +7,8 @@ use crate::config::PaginationConfig;
 use crate::core::error::AppError;
 use crate::model::dtos::{
     CreateEventRequestDto, EventConfirmationDto, EventResponseDto, EventUpdateChanges,
-    PaginatedPublicEventsResponse, PublicEventsQueryDto, UpdateEventRequestDto,
+    MyEventsQueryDto, PaginatedOrganizerEventsResponse, PaginatedPublicEventsResponse,
+    PublicEventsQueryDto, UpdateEventRequestDto,
 };
 use crate::repository::SeaOrmEventRepository;
 use crate::service::request_time::parse_request_time;
@@ -98,6 +99,32 @@ impl EventService {
         let (page, per_page) = self.normalize_pagination(query.page, query.per_page);
         self.repo
             .find_public_paginated(&query, page, per_page)
+            .await
+    }
+
+    /// Lists all events owned by the authenticated organizer, most recently updated first.
+    pub async fn get_my_events(
+        &self,
+        query: MyEventsQueryDto,
+        caller: &Identity,
+    ) -> Result<PaginatedOrganizerEventsResponse, AppError> {
+        if !caller.is_organizer() {
+            return Err(AppError::Forbidden(
+                "Only organizers can view their events".to_string(),
+            ));
+        }
+
+        if let Some(ref status) = query.status
+            && !matches!(status.as_str(), "Draft" | "Scheduled")
+        {
+            return Err(AppError::BadRequest(
+                "Invalid status filter: expected 'Draft' or 'Scheduled'".to_string(),
+            ));
+        }
+
+        let (page, per_page) = self.normalize_pagination(query.page, query.per_page);
+        self.repo
+            .find_by_organizer_paginated(caller.id, query.status.as_deref(), page, per_page)
             .await
     }
 

@@ -16,7 +16,10 @@ use uuid::Uuid;
 use eventManagement_api::{
     AppState, api,
     config::{HttpConfig, PaginationConfig},
-    model::dtos::{EventConfirmationDto, EventResponseDto, PaginatedPublicEventsResponse},
+    model::dtos::{
+        EventConfirmationDto, EventResponseDto, PaginatedOrganizerEventsResponse,
+        PaginatedPublicEventsResponse,
+    },
     repository::SeaOrmEventRepository,
     service::{EventService, MockVenueClient, VenueClient},
 };
@@ -131,8 +134,20 @@ async fn test_http_openapi_spec_is_public() {
     let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(spec["paths"]["/health"]["get"].is_object());
     assert!(spec["paths"]["/api/v1/events"]["get"].is_object());
+    assert!(spec["paths"]["/api/v1/events/mine"]["get"].is_object());
     assert!(spec["paths"]["/api/v1/events/{id}"]["get"].is_object());
     assert!(spec["paths"]["/api/v1/events/{id}"]["patch"].is_object());
+    assert_eq!(
+        spec["paths"]["/api/v1/events/mine"]["get"]["security"][0]["bearer_auth"],
+        serde_json::json!([])
+    );
+    let public_params = spec["paths"]["/api/v1/events"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !public_params.iter().any(|param| param["name"] == "status"),
+        "public GET /api/v1/events must not expose a status query parameter"
+    );
     assert_eq!(
         spec["paths"]["/api/v1/events"]["post"]["security"][0]["bearer_auth"],
         serde_json::json!([])
@@ -313,6 +328,193 @@ async fn test_http_get_events_paginated_and_alias_route() {
         .await
         .unwrap();
     assert_eq!(alias.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_http_get_events_excludes_non_public_and_past_and_ignores_status_filter() {
+    let db = TestDb::new().await;
+    let venue_id = Uuid::new_v4();
+
+    EventSeed::draft(ORGANIZER_ID, "Draft Show")
+        .insert(&db.conn)
+        .await;
+    EventSeed::scheduled_unpublished(
+        ORGANIZER_ID,
+        venue_id,
+        "Unpublished Scheduled",
+        Utc::now() + Duration::days(3),
+    )
+    .insert(&db.conn)
+    .await;
+    let past_id = EventSeed::published(
+        ORGANIZER_ID,
+        venue_id,
+        "Past Published",
+        Utc::now() - Duration::hours(1),
+    )
+    .insert(&db.conn)
+    .await;
+    let upcoming_id = EventSeed::published(
+        ORGANIZER_ID,
+        venue_id,
+        "Upcoming Published",
+        Utc::now() + Duration::days(5),
+    )
+    .clear_zones()
+    .with_zone("z-pit", "Pit", Some(65_000))
+    .with_zone("z-upper", "Upper", Some(30_000))
+    .with_deleted_zone("z-old", "Old", Some(5_000))
+    .insert(&db.conn)
+    .await;
+
+    let app = create_test_app(db.conn.clone(), Arc::new(MockVenueClient::new_permissive()));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events?status=Draft")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(raw["total_items"], 1);
+    assert_eq!(raw["items"][0]["id"], upcoming_id.to_string());
+    assert_eq!(raw["items"][0]["min_price"], 30000);
+    assert_eq!(raw["items"][0]["currency"], "USD");
+    assert!(
+        raw["items"][0]["event_starts_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+
+    // Past published event leaves the list, but remains readable by ID.
+    let past_detail = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/events/{past_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(past_detail.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_http_get_my_events_filtering_ordering_and_alias_exclusion() {
+    let db = TestDb::new().await;
+    let other_organizer = Uuid::new_v4();
+    let venue_id = Uuid::new_v4();
+    let base = Utc::now() - Duration::hours(12);
+
+    let draft_id = EventSeed::draft(ORGANIZER_ID, "My Draft")
+        .with_timestamps(base, base + Duration::hours(4))
+        .insert(&db.conn)
+        .await;
+    let scheduled_id = EventSeed::scheduled_unpublished(
+        ORGANIZER_ID,
+        venue_id,
+        "My Scheduled",
+        Utc::now() + Duration::days(10),
+    )
+    .with_timestamps(base, base + Duration::hours(2))
+    .insert(&db.conn)
+    .await;
+    EventSeed::published(
+        other_organizer,
+        venue_id,
+        "Other Organizer Event",
+        Utc::now() + Duration::days(10),
+    )
+    .with_timestamps(base, base + Duration::hours(8))
+    .insert(&db.conn)
+    .await;
+
+    let app = create_test_app(db.conn.clone(), Arc::new(MockVenueClient::new_permissive()));
+
+    // Querying with another organizer_id parameter still returns only the caller's events.
+    let all_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/events/mine?organizer_id={other_organizer}"
+                ))
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_res.status(), StatusCode::OK);
+    let all_body = to_bytes(all_res.into_body(), usize::MAX).await.unwrap();
+    let all_raw: serde_json::Value = serde_json::from_slice(&all_body).unwrap();
+    assert!(all_raw["items"][0]["artist"].is_null());
+    assert!(all_raw["items"][0]["sales_window"].is_null());
+    assert!(all_raw["items"][0]["published_at"].is_null());
+    assert!(
+        all_raw["items"][0]["updated_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+
+    let all: PaginatedOrganizerEventsResponse = serde_json::from_value(all_raw).unwrap();
+    assert_eq!(all.total_items, 2);
+    assert_eq!(all.items[0].id, draft_id);
+    assert_eq!(all.items[1].id, scheduled_id);
+
+    let filtered = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events/mine?status=Scheduled")
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let filtered_body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+    let filtered_page: PaginatedOrganizerEventsResponse =
+        serde_json::from_slice(&filtered_body).unwrap();
+    assert_eq!(filtered_page.total_items, 1);
+    assert_eq!(filtered_page.items[0].id, scheduled_id);
+
+    for bad_status in ["Published", "draft", "Cancelled", ""] {
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/events/mine?status={bad_status}"))
+                    .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_json_400(bad).await;
+    }
+
+    // Legacy `/events` compatibility alias does not expose `/mine`.
+    let alias_mine = app
+        .oneshot(
+            Request::builder()
+                .uri("/events/mine")
+                .header(header::AUTHORIZATION, bearer(ORGANIZER_ID))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_json_400(alias_mine).await;
 }
 
 // ==================== Transitional POST & PATCH ====================

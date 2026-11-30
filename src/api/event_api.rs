@@ -8,8 +8,9 @@ use crate::core::error::AppError;
 #[allow(unused_imports)]
 use crate::core::error::ErrorResponseDto;
 use crate::model::dtos::{
-    CreateEventRequestDto, EventConfirmationDto, EventResponseDto, PaginatedPublicEventsResponse,
-    PublicEventsQueryDto, UpdateEventRequestDto,
+    CreateEventRequestDto, EventConfirmationDto, EventResponseDto, MyEventsQueryDto,
+    PaginatedOrganizerEventsResponse, PaginatedPublicEventsResponse, PublicEventsQueryDto,
+    UpdateEventRequestDto,
 };
 
 const SERVER_OWNED_EVENT_FIELDS: &[&str] = &[
@@ -106,6 +107,37 @@ pub async fn get_events(
     Ok(Json(result))
 }
 
+/// List the authenticated organizer's events across all states, most recently updated first.
+///
+/// Requires an organizer bearer token. Supports optional `status` filter (`Draft` or `Scheduled`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/events/mine",
+    params(
+        MyEventsQueryDto
+    ),
+    responses(
+        (status = 200, description = "Paginated list of the caller's events", body = PaginatedOrganizerEventsResponse),
+        (status = 400, description = "Unknown status filter or malformed query parameter", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 503, description = "Request timeout or database unavailable", body = ErrorResponseDto),
+        (status = 500, description = "Internal server error", body = ErrorResponseDto)
+    ),
+    security(
+        ("bearer_auth" = [])
+    ),
+    tag = "events"
+)]
+pub async fn get_my_events(
+    State(state): State<AppState>,
+    Authenticated(caller): Authenticated,
+    ApiQuery(query): ApiQuery<MyEventsQueryDto>,
+) -> Result<Json<PaginatedOrganizerEventsResponse>, AppError> {
+    let result = state.event_service.get_my_events(query, &caller).await?;
+    Ok(Json(result))
+}
+
 /// Create an event for the authenticated organizer.
 ///
 /// Transitional endpoint retained until C1 introduces draft creation with Idempotency-Key.
@@ -171,6 +203,14 @@ pub async fn update_event(
 }
 
 pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/", get(get_events).post(create_event))
+        .route("/mine", get(get_my_events))
+        .route("/:id", get(get_event_by_id).patch(update_event))
+}
+
+/// Compatibility alias routes mounted under `/events`; new routes are added only to `/api/v1/events`.
+pub fn legacy_alias_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(get_events).post(create_event))
         .route("/:id", get(get_event_by_id).patch(update_event))

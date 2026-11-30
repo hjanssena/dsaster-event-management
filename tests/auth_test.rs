@@ -422,6 +422,107 @@ async fn invalid_token_on_an_event_read_is_anonymous() {
     }
 }
 
+#[tokio::test]
+async fn unpublished_event_read_is_visible_only_to_owner_and_404_for_everyone_else() {
+    let db = TestDb::new().await;
+    let draft_id = EventSeed::draft(ORGANIZER_ID, "Private Draft")
+        .insert(&db.conn)
+        .await;
+    let scheduled_id = EventSeed::scheduled_unpublished(
+        ORGANIZER_ID,
+        Uuid::new_v4(),
+        "Unpublished Scheduled",
+        Utc::now() + Duration::days(30),
+    )
+    .insert(&db.conn)
+    .await;
+    let app = app(db.conn.clone());
+
+    let venue_owner_same_sub = bearer(&token_with_role(ORGANIZER_ID, "VENUE_OWNER"));
+    let other_organizer = organizer_bearer(Uuid::new_v4());
+    let mut non_owner_headers: Vec<Option<String>> = vec![
+        None,
+        Some(venue_owner_same_sub),
+        Some(other_organizer),
+        Some(format!("Bearer mock:{ORGANIZER_ID}")),
+    ];
+    non_owner_headers.extend(bad_tokens_for_public_endpoints().into_iter().map(Some));
+
+    for event_id in [draft_id, scheduled_id] {
+        let uri = format!("/api/v1/events/{event_id}");
+        let owner_res = app
+            .clone()
+            .oneshot(get_request(&uri, Some(&organizer_bearer(ORGANIZER_ID))))
+            .await
+            .unwrap();
+        assert_eq!(owner_res.status(), StatusCode::OK, "{event_id}");
+
+        let lowercase_role_res = app
+            .clone()
+            .oneshot(get_request(
+                &uri,
+                Some(&bearer(&token_with_role(ORGANIZER_ID, "organizer"))),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lowercase_role_res.status(), StatusCode::OK, "{event_id}");
+
+        for auth in &non_owner_headers {
+            let res = app
+                .clone()
+                .oneshot(get_request(&uri, auth.as_deref()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{event_id} {auth:?}");
+            assert_eq!(
+                body_json(res).await["error"],
+                format!("Event with ID {event_id} not found")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mine_requires_verified_organizer_token() {
+    let db = TestDb::new().await;
+    let app = app(db.conn.clone());
+
+    let mut unauth_cases = missing_token_headers();
+    unauth_cases.extend(
+        rejected_tokens()
+            .into_iter()
+            .map(|(case, token)| (case, Some(bearer(&token)))),
+    );
+    for (case, authorization) in unauth_cases {
+        let response = app
+            .clone()
+            .oneshot(get_request("/api/v1/events/mine", authorization.as_deref()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert!(body_json(response).await["error"].is_string(), "{case}");
+    }
+
+    let wrong_role = app
+        .clone()
+        .oneshot(get_request(
+            "/api/v1/events/mine",
+            Some(&venue_owner_bearer()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong_role.status(), StatusCode::FORBIDDEN);
+
+    let lowercase_organizer = app
+        .oneshot(get_request(
+            "/api/v1/events/mine",
+            Some(&bearer(&token_with_role(ORGANIZER_ID, "organizer"))),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(lowercase_organizer.status(), StatusCode::OK);
+}
+
 async fn whoami(MaybeAuthenticated(caller): MaybeAuthenticated) -> String {
     match caller {
         Some(identity) => format!("{} {}", identity.id, identity.role),

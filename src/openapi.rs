@@ -15,7 +15,7 @@ pub fn swagger_ui() -> SwaggerUi {
 
 ### Authenticate
 
-`GET /api/v1/events` and `/health` are public. `GET /api/v1/events/{id}` is public for published events and returns unpublished events only to the owning organizer's token. Organizer endpoints require an `HS256` bearer token signed with `JWT_SECRET`.
+`GET /api/v1/events` and `/health` are public. `GET /api/v1/events/{id}` is public for published events and returns unpublished events only to the owning organizer's token. `GET /api/v1/events/mine` and write endpoints require an `HS256` bearer token signed with `JWT_SECRET`.
 
 1. Select **Authorize** at the top of this page.
 2. In the `bearer_auth` value, enter your token **without the `Bearer ` prefix**.
@@ -32,8 +32,9 @@ pub fn swagger_ui() -> SwaggerUi {
     ),
     paths(
         crate::api::health_api::health_check,
-        crate::api::event_api::get_event_by_id,
         crate::api::event_api::get_events,
+        crate::api::event_api::get_my_events,
+        crate::api::event_api::get_event_by_id,
         crate::api::event_api::create_event,
         crate::api::event_api::update_event,
     ),

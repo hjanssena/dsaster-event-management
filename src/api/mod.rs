@@ -18,7 +18,7 @@ pub fn build_router(state: AppState, http: &HttpConfig) -> Router {
         .merge(openapi::swagger_ui())
         .route("/health", get(health_api::health_check))
         .nest("/api/v1/events", event_api::routes())
-        .nest("/events", event_api::routes()) // Compatibility alias: no new routes here
+        .nest("/events", event_api::legacy_alias_routes()) // Compatibility alias: no new routes here
         .with_state(state);
 
     // Layers added later wrap earlier ones: CORS wraps everything, including a

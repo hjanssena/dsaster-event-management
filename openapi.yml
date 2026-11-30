@@ -6,7 +6,7 @@ info:
 
     ### Authenticate
 
-    `GET /api/v1/events` and `/health` are public. `GET /api/v1/events/{id}` is public for published events and returns unpublished events only to the owning organizer's token. Organizer endpoints require an `HS256` bearer token signed with `JWT_SECRET`.
+    `GET /api/v1/events` and `/health` are public. `GET /api/v1/events/{id}` is public for published events and returns unpublished events only to the owning organizer's token. `GET /api/v1/events/mine` and write endpoints require an `HS256` bearer token signed with `JWT_SECRET`.
 
     1. Select **Authorize** at the top of this page.
     2. In the `bearer_auth` value, enter your token **without the `Bearer ` prefix**.
@@ -135,6 +135,78 @@ paths:
                 $ref: '#/components/schemas/ErrorResponseDto'
         '500':
           description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+      security:
+      - bearer_auth: []
+  /api/v1/events/mine:
+    get:
+      tags:
+      - events
+      summary: List the authenticated organizer's events across all states, most recently updated first.
+      description: Requires an organizer bearer token. Supports optional `status` filter (`Draft` or `Scheduled`).
+      operationId: get_my_events
+      parameters:
+      - name: page
+        in: query
+        description: Page number, starting at 1. Defaults to 1; a value of 0 is treated as 1.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+      - name: per_page
+        in: query
+        description: Events per page. Defaults to EVENTS_PAGE_SIZE_DEFAULT (10), clamped to 1..=EVENTS_PAGE_SIZE_MAX (100).
+        required: false
+        schema:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+      - name: status
+        in: query
+        description: 'Optional status filter: Draft or Scheduled. Any other value returns 400.'
+        required: false
+        schema:
+          type: string
+          nullable: true
+      responses:
+        '200':
+          description: Paginated list of the caller's events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedOrganizerEventsResponse'
+        '400':
+          description: Unknown status filter or malformed query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '401':
+          description: Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '403':
+          description: The token's role is not ORGANIZER
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '503':
+          description: Request timeout or database unavailable
           content:
             application/json:
               schema:

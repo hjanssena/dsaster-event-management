@@ -2,16 +2,20 @@ mod common;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{Duration, Utc};
-use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 use eventManagement_api::{
     config::PaginationConfig,
     core::error::AppError,
     model::dtos::{
-        CreateEventRequestDto, PublicEventsQueryDto, RequestTime, UpdateEventRequestDto,
+        CreateEventRequestDto, MyEventsQueryDto, PublicEventsQueryDto, RequestTime,
+        UpdateEventRequestDto,
     },
     repository::SeaOrmEventRepository,
     service::{
@@ -300,6 +304,176 @@ async fn test_get_events_pagination_and_filters() {
         .unwrap();
     assert_eq!(by_organizer.total_items, 1);
     assert_eq!(by_organizer.items[0].name, "OrgB VenueB");
+}
+
+struct SqlQueryCounter {
+    count: Arc<AtomicUsize>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SqlQueryCounter {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_get_events_does_not_run_n_plus_one_queries() {
+    let db = TestDb::new().await;
+    let organizer_id = Uuid::new_v4();
+    let venue_id = Uuid::new_v4();
+
+    for i in 1..=25 {
+        let base_price = i * 1_000;
+        EventSeed::published(
+            organizer_id,
+            venue_id,
+            &format!("Batch Event {i}"),
+            Utc::now() + Duration::days(i),
+        )
+        .clear_zones()
+        .with_zone("z-upper", "Upper", Some(base_price))
+        .with_zone("z-lower", "Lower", Some(base_price + 10_000))
+        .with_zone("z-pit", "Pit", Some(base_price + 20_000))
+        .insert(&db.conn)
+        .await;
+    }
+
+    let mut options = ConnectOptions::new(db.url().to_string());
+    options.max_connections(2).sqlx_logging(true);
+    let logged_conn = Database::connect(options).await.unwrap();
+    let service = default_service(&logged_conn);
+
+    let query_count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(SqlQueryCounter {
+        count: query_count.clone(),
+    });
+
+    let page = service
+        .get_events(PublicEventsQueryDto {
+            page: Some(1),
+            per_page: Some(25),
+            venue_id: None,
+            organizer_id: None,
+        })
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+
+    assert_eq!(page.items.len(), 25);
+    assert_eq!(page.items[0].min_price, Some(1_000));
+    assert_eq!(page.items[24].min_price, Some(25_000));
+
+    let executed = query_count.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&executed),
+        "expected constant query count (1..=3), executed {executed} SQL queries for 25 events"
+    );
+
+    logged_conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_get_my_events_returns_owned_states_ordered_by_updated_at_desc_and_validates_status() {
+    let db = TestDb::new().await;
+    let owner = identity("ORGANIZER");
+    let other = identity("ORGANIZER");
+    let venue_id = Uuid::new_v4();
+    let base = Utc::now() - Duration::hours(10);
+
+    let oldest_id = EventSeed::draft(owner.id, "Oldest Draft")
+        .with_timestamps(base, base + Duration::hours(1))
+        .insert(&db.conn)
+        .await;
+    let mid_id = EventSeed::scheduled_unpublished(
+        owner.id,
+        venue_id,
+        "Unpublished Scheduled",
+        Utc::now() + Duration::days(15),
+    )
+    .with_timestamps(base, base + Duration::hours(3))
+    .insert(&db.conn)
+    .await;
+    let newest_past_id = EventSeed::published(
+        owner.id,
+        venue_id,
+        "Past Published",
+        Utc::now() - Duration::hours(2),
+    )
+    .with_timestamps(base, base + Duration::hours(5))
+    .insert(&db.conn)
+    .await;
+
+    // Another organizer's event must never appear.
+    EventSeed::published(
+        other.id,
+        venue_id,
+        "Foreign Event",
+        Utc::now() + Duration::days(10),
+    )
+    .with_timestamps(base, base + Duration::hours(9))
+    .insert(&db.conn)
+    .await;
+
+    let service = default_service(&db.conn);
+
+    let all = service
+        .get_my_events(MyEventsQueryDto::default(), &owner)
+        .await
+        .unwrap();
+    assert_eq!(all.total_items, 3);
+    let ids: Vec<Uuid> = all.items.iter().map(|item| item.id).collect();
+    assert_eq!(ids, vec![newest_past_id, mid_id, oldest_id]);
+
+    let drafts = service
+        .get_my_events(
+            MyEventsQueryDto {
+                status: Some("Draft".to_string()),
+                ..Default::default()
+            },
+            &owner,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drafts.total_items, 1);
+    assert_eq!(drafts.items[0].id, oldest_id);
+
+    let scheduled = service
+        .get_my_events(
+            MyEventsQueryDto {
+                status: Some("Scheduled".to_string()),
+                ..Default::default()
+            },
+            &owner,
+        )
+        .await
+        .unwrap();
+    assert_eq!(scheduled.total_items, 2);
+
+    for bad_status in ["", "draft", "scheduled", "Published", "Cancelled"] {
+        let err = service
+            .get_my_events(
+                MyEventsQueryDto {
+                    status: Some(bad_status.to_string()),
+                    ..Default::default()
+                },
+                &owner,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)), "{bad_status}");
+    }
+
+    let forbidden = service
+        .get_my_events(MyEventsQueryDto::default(), &identity("VENUE_OWNER"))
+        .await
+        .unwrap_err();
+    assert!(matches!(forbidden, AppError::Forbidden(_)));
 }
 
 // ==================== Transitional POST & PATCH ====================
