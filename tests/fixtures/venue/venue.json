@@ -1,0 +1,18 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "name": "Arena Ciudad de Mexico",
+  "description": "Large indoor arena for major concerts and events",
+  "address": "Avenida de las Granjas 800, Azcapotzalco",
+  "city": "Ciudad de Mexico",
+  "country": "MX",
+  "location": {
+    "lat": 19.4894,
+    "lng": -99.183
+  },
+  "externalId": "282893735",
+  "externalSource": "nominatim",
+  "osmRef": "way:123456",
+  "latestMapVersion": 1,
+  "ownerId": "owner-1",
+  "createdAt": "2026-03-28T09:00:00.000Z"
+}

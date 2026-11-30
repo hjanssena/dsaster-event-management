@@ -20,6 +20,27 @@ pub const INVALID_TOKEN_MESSAGE: &str = "Invalid or expired token";
 /// Role of the partners who own events, as Auth Service sends it.
 pub const ORGANIZER_ROLE: &str = "ORGANIZER";
 
+/// A verified bearer token, kept to forward to services that check it too (such
+/// as Venue Service). Its `Debug` never shows the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BearerToken(String);
+
+impl BearerToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        BearerToken(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BearerToken([redacted])")
+    }
+}
+
 /// The caller of a request, taken only from a verified token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -27,6 +48,8 @@ pub struct Identity {
     pub id: Uuid,
     /// The token's `role`, as sent (Auth Service sends it in uppercase).
     pub role: String,
+    /// The token itself, to forward to Venue Service.
+    pub token: BearerToken,
 }
 
 impl Identity {
@@ -83,6 +106,7 @@ impl Hs256TokenVerifier {
         Ok(Identity {
             id,
             role: data.claims.role,
+            token: BearerToken::new(token),
         })
     }
 }
@@ -166,10 +190,15 @@ mod tests {
             identity,
             Identity {
                 id: sub,
-                role: "ORGANIZER".to_string()
+                role: "ORGANIZER".to_string(),
+                token: BearerToken::new(token.clone()),
             }
         );
         assert!(identity.is_organizer());
+        assert_eq!(identity.token.as_str(), token);
+        let debug = format!("{identity:?}");
+        assert!(!debug.contains(&token), "{debug}");
+        assert!(debug.contains("BearerToken([redacted])"), "{debug}");
     }
 
     #[test]
@@ -244,6 +273,7 @@ mod tests {
         let identity = |role: &str| Identity {
             id: Uuid::nil(),
             role: role.to_string(),
+            token: BearerToken::new("t"),
         };
         assert!(identity("ORGANIZER").is_organizer());
         assert!(identity("organizer").is_organizer());

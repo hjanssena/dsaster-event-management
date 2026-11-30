@@ -30,8 +30,9 @@ pub fn swagger_ui() -> SwaggerUi {
 
 1. **POST /api/v1/events** creates a draft. Only `name` is required; you can add `artist`, `tour`, `support_acts`, `event_starts_at`, `doors_open_at`, `description` and `poster_url` now or later. Send an `Idempotency-Key` header with a new UUID for each event form, and reuse it if you retry: a repeat returns the first response instead of a second draft.
 2. **PATCH /api/v1/events/{id}** changes show details. Fields you leave out stay as they are; `null` clears an optional field.
-3. **PUT /api/v1/events/{id}/sales-window** sets `starts_at` and `ends_at`. They must satisfy now < `starts_at` < `ends_at` <= `event_starts_at`.
-4. **POST /api/v1/events/{id}/schedule** schedules the draft when it has an artist, a show start, a venue with every zone priced, and a sales window that has not opened. If sales open within `EVENT_VISIBILITY_LEAD_DAYS` (10 by default), the event becomes public at once; otherwise it becomes public that many days before sales open.
+3. **PUT /api/v1/events/{id}/venue** sets the venue and prices its zones. Every save reads the venue's latest seat map from Venue Service, records its version, and takes zone names from the map. Prices are integers in thousandths of a US dollar. On the same venue, a zone you leave out keeps its price; on a new venue, the previous prices are replaced.
+4. **PUT /api/v1/events/{id}/sales-window** sets `starts_at` and `ends_at`. They must satisfy now < `starts_at` < `ends_at` <= `event_starts_at`.
+5. **POST /api/v1/events/{id}/schedule** schedules the draft when it has an artist, a show start, a venue with every zone priced, and a sales window that has not opened. If sales open within `EVENT_VISIBILITY_LEAD_DAYS` (10 by default), the event becomes public at once; otherwise it becomes public that many days before sales open.
 
 Every accepted change increases `version` by one. Once a scheduled event's sales open, every change gets 409.
 
@@ -73,7 +74,7 @@ Select **Schema** beside **Example Value** to read each request or response fiel
 - **404:** the event does not exist, or it is not yours (or, when reading, not public yet).
 - **409:** the event is scheduled and its sales have opened, so it can no longer change.
 - **422:** a value breaks a rule: a field limit, a time without an offset, an out-of-order sales window, a failed scheduling check, or an `Idempotency-Key` reused with a different request. The `error` message says which.
-- **503:** the request timed out or the database is unavailable; retry after `Retry-After` seconds.
+- **503:** the request timed out, or the database or Venue Service is unavailable; retry after `Retry-After` seconds.
 - **500:** the service could not complete the request; check the service logs.
 
 Every error returns a JSON body with an `error` message.
@@ -86,6 +87,7 @@ Every error returns a JSON body with an `error` message.
         crate::api::event_api::get_event_by_id,
         crate::api::event_api::create_event,
         crate::api::event_api::patch_event,
+        crate::api::event_api::set_venue,
         crate::api::event_api::set_sales_window,
         crate::api::event_api::schedule_event,
     ),
@@ -95,6 +97,8 @@ Every error returns a JSON body with an `error` message.
             crate::model::dtos::CreateEventRequest,
             crate::model::dtos::PatchEventRequest,
             crate::model::dtos::SalesWindowRequest,
+            crate::model::dtos::SetVenueRequest,
+            crate::model::dtos::ZonePriceRequest,
             crate::model::dtos::ZoneDto,
             crate::model::dtos::SalesWindowDto,
             crate::model::dtos::EventSummaryDto,

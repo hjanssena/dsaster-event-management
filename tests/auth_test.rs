@@ -44,6 +44,11 @@ fn changes() -> Vec<(&'static str, &'static str, serde_json::Value)> {
             }),
         ),
         ("POST", "/schedule", serde_json::Value::Null),
+        (
+            "PUT",
+            "/venue",
+            serde_json::json!({"venue_id": Uuid::new_v4(), "zones": []}),
+        ),
     ]
 }
 

@@ -32,3 +32,5 @@ reqwest = { version = "0.12", features = ["json"] }
 jsonwebtoken = "9.3"
 # SHA-256 of create requests for Idempotency-Key (data model §4); already built by sqlx
 sha2 = "0.10"
+# Full jitter for retries of outgoing calls (ADR-008); already built by sqlx
+rand = "0.8"

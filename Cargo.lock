@@ -697,6 +697,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "jsonwebtoken",
+ "rand 0.8.8",
  "reqwest",
  "sea-orm",
  "sea-orm-migration",

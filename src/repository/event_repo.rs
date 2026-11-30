@@ -76,6 +76,44 @@ pub struct ZoneSummary {
     pub unpriced: u64,
 }
 
+impl ZoneSummary {
+    /// Counts the active zones and the unpriced ones among them.
+    pub fn of(zones: &[event_pricing_tier::Model]) -> Self {
+        ZoneSummary {
+            active: zones.len() as u64,
+            unpriced: zones.iter().filter(|zone| zone.price.is_none()).count() as u64,
+        }
+    }
+}
+
+/// A zone row to update in place: its id, the map's name, and a new price
+/// (`None` keeps the current one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneUpdate {
+    pub id: Uuid,
+    pub name: String,
+    pub price: Option<i64>,
+}
+
+/// A zone row to add: its `venue_zone_id`, the map's name and its price, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneInsert {
+    pub venue_zone_id: String,
+    pub name: String,
+    pub price: Option<i64>,
+}
+
+/// The venue and zone writes of a venue save (ADR-001).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VenueWrites {
+    pub venue_id: Uuid,
+    pub venue_map_version: i32,
+    /// Active zone rows to soft-delete.
+    pub soft_delete: Vec<Uuid>,
+    pub update: Vec<ZoneUpdate>,
+    pub insert: Vec<ZoneInsert>,
+}
+
 /// Column changes of an accepted edit. `None` leaves a column as it is; for
 /// nullable columns, `Some(None)` clears it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,6 +130,8 @@ pub struct EventUpdate {
     pub sale_ends_at: Option<DateTime<Utc>>,
     /// Scheduling: `Draft` to `Scheduled`. The update then also requires `status = 'Draft'`.
     pub schedule: bool,
+    /// A venue save: the venue, its map version and the zone writes.
+    pub venue: Option<VenueWrites>,
 }
 
 /// What the service decided for an editable event.
@@ -103,9 +143,11 @@ pub enum Decision {
     Unchanged,
 }
 
-/// Decides an edit from the event, read under its row lock, and its zones. An error
-/// rolls the edit back.
-pub type Decide = Box<dyn FnOnce(&event::Model, ZoneSummary) -> Result<Decision, AppError> + Send>;
+/// Decides an edit from the event, read under its row lock, and its active zones.
+/// An error rolls the edit back.
+pub type Decide = Box<
+    dyn FnOnce(&event::Model, &[event_pricing_tier::Model]) -> Result<Decision, AppError> + Send,
+>;
 
 /// What an edit did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,27 +438,14 @@ impl EventRepository for SeaOrmEventRepository {
             return Ok(EditOutcome::Locked);
         }
 
-        // 2. Active zones, for the scheduling checks.
-        let zones_row = txn
-            .query_one(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT count(*) AS active, count(*) FILTER (WHERE price IS NULL) AS unpriced \
-                 FROM event_pricing_tiers WHERE event_id = $1 AND deleted_at IS NULL",
-                [id.into()],
-            ))
-            .await?
-            .ok_or_else(|| AppError::InternalServerError("zone count returned no row".into()))?;
-        let summary = ZoneSummary {
-            active: u64::try_from(zones_row.try_get::<i64>("", "active")?).unwrap_or(0),
-            unpriced: u64::try_from(zones_row.try_get::<i64>("", "unpriced")?).unwrap_or(0),
-        };
+        // 2. Active zones, for the scheduling checks and venue saves.
+        let zones_now = active_zones(&txn, id).await?;
 
         // 3. The service's decision; an error rolls back.
-        let update = match decide(&current, summary)? {
+        let update = match decide(&current, &zones_now)? {
             Decision::Unchanged => {
-                let zones = active_zones(&txn, id).await?;
                 txn.commit().await?;
-                return Ok(EditOutcome::Updated(Box::new(current), zones));
+                return Ok(EditOutcome::Updated(Box::new(current), zones_now));
             }
             Decision::Apply(update) => *update,
         };
@@ -457,6 +486,10 @@ impl EventRepository for SeaOrmEventRepository {
         if schedule {
             changes.status = Set(EventStatus::Scheduled);
         }
+        if let Some(venue) = &update.venue {
+            changes.venue_id = Set(Some(venue.venue_id));
+            changes.venue_map_version = Set(Some(venue.venue_map_version));
+        }
         let mut query = event::Entity::update_many()
             .set(changes)
             .col_expr(
@@ -477,6 +510,55 @@ impl EventRepository for SeaOrmEventRepository {
             // The database clock passed sale_starts_at since step 1.
             return Ok(EditOutcome::Locked);
         };
+
+        // 4b. Zone writes of a venue save, after the lock passed (ADR-001). Soft
+        //     deletes first, so a re-added zone never meets an active duplicate.
+        if let Some(venue) = update.venue {
+            if !venue.soft_delete.is_empty() {
+                event_pricing_tier::Entity::update_many()
+                    .col_expr(
+                        event_pricing_tier::Column::DeletedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .col_expr(
+                        event_pricing_tier::Column::UpdatedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .filter(event_pricing_tier::Column::Id.is_in(venue.soft_delete))
+                    .exec(&txn)
+                    .await?;
+            }
+            for zone in venue.update {
+                let mut changes = event_pricing_tier::ActiveModel {
+                    name: Set(zone.name),
+                    ..Default::default()
+                };
+                if let Some(price) = zone.price {
+                    changes.price = Set(Some(price));
+                }
+                event_pricing_tier::Entity::update_many()
+                    .set(changes)
+                    .col_expr(
+                        event_pricing_tier::Column::UpdatedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .filter(event_pricing_tier::Column::Id.eq(zone.id))
+                    .exec(&txn)
+                    .await?;
+            }
+            for zone in venue.insert {
+                event_pricing_tier::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    event_id: Set(id),
+                    venue_zone_id: Set(zone.venue_zone_id),
+                    name: Set(zone.name),
+                    price: Set(zone.price),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+            }
+        }
 
         // 5. A scheduled event that reached its visibility moment is published by
         //    this request, without a second version increment (ADR-003).

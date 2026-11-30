@@ -2,5 +2,6 @@ pub mod event_repo;
 
 pub use event_repo::{
     CreateOutcome, Decide, Decision, EditOutcome, EventRepository, EventUpdate, IdempotencyRecord,
-    NewEvent, Page, PublishedFilter, SeaOrmEventRepository, ZoneSummary,
+    NewEvent, Page, PublishedFilter, SeaOrmEventRepository, VenueWrites, ZoneInsert, ZoneSummary,
+    ZoneUpdate,
 };
