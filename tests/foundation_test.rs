@@ -22,11 +22,12 @@ use tower::ServiceExt;
 use common::db::{TestDb, admin, admin_url_from, database_exists, url_for_database};
 use eventManagement_api::{
     api::middleware::{apply, request_deadline},
+    config::{BreakerConfig, RetryConfig},
     config::{DbConfig, HttpConfig},
     core::error::AppError,
     db,
     migration::{Migrator, MigratorTrait},
-    service::{HttpVenueClient, VenueClient},
+    service::{HttpVenueClient, VenueClient, resilience::Resilience},
 };
 
 async fn count(db: &TestDb, sql: &str) -> i64 {
@@ -464,12 +465,31 @@ async fn venue_service_call_stops_at_the_configured_timeout() {
         }
     });
 
-    let client = HttpVenueClient::new(format!("http://{address}"), Duration::from_millis(200));
+    let resilience = Resilience::new(
+        "venue-service",
+        RetryConfig {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+        },
+        BreakerConfig {
+            failure_threshold: 5,
+            open_duration: Duration::from_secs(30),
+        },
+    );
+    let client = HttpVenueClient::new(
+        format!("http://{address}"),
+        Duration::from_millis(200),
+        resilience,
+    );
     let started = std::time::Instant::now();
-    let result = client.verify_venue_exists(uuid::Uuid::new_v4()).await;
+    let result = client.latest_map(uuid::Uuid::new_v4(), "token").await;
     let elapsed = started.elapsed();
 
-    assert!(result.is_err(), "a call past the timeout must fail");
+    assert!(
+        matches!(result, Err(AppError::ServiceUnavailable { .. })),
+        "a call past the timeout must fail with 503: {result:?}"
+    );
     assert!(
         elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
         "stopped after {elapsed:?}"

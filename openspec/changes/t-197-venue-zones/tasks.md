@@ -16,7 +16,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 2. Venue Service client
 
-- [ ] 2.1 Rewrite `src/service/venue_client.rs`: the `VenueClient::latest_map` trait, `SeatMap`, and `HttpVenueClient` on top of `Resilience`, with per-attempt timeouts (design §2). Remove `MockVenueClient` and `verify_venue_exists`.
+- [x] 2.1 Rewrite `src/service/venue_client.rs`: the `VenueClient::latest_map` trait, `SeatMap`, and `HttpVenueClient` on top of `Resilience`, with per-attempt timeouts (design §2). Remove `MockVenueClient` and `verify_venue_exists`.
   - Add `tests/common/venue_stub.rs` and `tests/fixtures/venue/` (design §8).
   - Rewrite `tests/venue_client_test.rs`, with one test per scenario:
     - `venue-client`: seat map with the forwarded token, unknown venue, no map (both forms), `401`/`403` → `503` not retried, 50,000-seat map

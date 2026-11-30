@@ -7,4 +7,4 @@ pub mod venue_client;
 
 pub use event_srv::EventService;
 pub use token_verifier::{BearerToken, Hs256TokenVerifier, Identity, TokenVerifier};
-pub use venue_client::{HttpVenueClient, MockVenueClient, VenueClient};
+pub use venue_client::{HttpVenueClient, MapZone, SeatMap, VenueClient};

@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod db;
 pub mod fixtures;
+pub mod venue_stub;
 
 use std::sync::Arc;
 
