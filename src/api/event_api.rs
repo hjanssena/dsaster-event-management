@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, put},
 };
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::core::error::AppError;
 use crate::core::error::ErrorResponseDto;
 use crate::model::dtos::{
     CreateEventRequest, EventDto, MyEventsQuery, PaginatedEventSummaryResponse,
-    PaginatedMyEventSummaryResponse, PublicEventsQuery,
+    PaginatedMyEventSummaryResponse, PatchEventRequest, PublicEventsQuery, SalesWindowRequest,
 };
 
 /// Get one event.
@@ -147,10 +147,85 @@ pub async fn create_event(
     Ok((status, Json(created.body)).into_response())
 }
 
+/// Edit show details.
+///
+/// Requires the owner's organizer token. Fields left out stay as they are; `null`
+/// clears an optional field. Locked with 409 once a scheduled event's sales open.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/events/{id}",
+    params(("id" = Uuid, Path, description = "Event UUID")),
+    request_body = PatchEventRequest,
+    responses(
+        (status = 200, description = "The event after the edit, with its new version", body = EventDto),
+        (status = 400, description = "Malformed JSON or UUID, an empty body, or a server-owned or unknown field", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 404, description = "No such event, or owned by another organizer", body = ErrorResponseDto),
+        (status = 409, description = "Event locked: it is scheduled and its sales have opened", body = ErrorResponseDto),
+        (status = 422, description = "A field breaks its limit, a time has no offset, doors open after the show, the show starts before sales end, or a scheduled event loses its artist or show start", body = ErrorResponseDto),
+        (status = 503, description = "Request timed out or the database is unavailable; see Retry-After", body = ErrorResponseDto),
+        (status = 500, description = "Internal server error", body = ErrorResponseDto)
+    ),
+    security(("bearer_auth" = [])),
+    tag = "events"
+)]
+pub async fn patch_event(
+    State(state): State<AppState>,
+    Authenticated(caller): Authenticated,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(request): ApiJson<PatchEventRequest>,
+) -> Result<Json<EventDto>, AppError> {
+    Ok(Json(
+        state
+            .event_service
+            .patch_event(&caller, id, request)
+            .await?,
+    ))
+}
+
+/// Set the sales window.
+///
+/// Requires the owner's organizer token. Both times are required and must satisfy
+/// now < starts_at < ends_at <= event_starts_at, by the server clock.
+#[utoipa::path(
+    put,
+    path = "/api/v1/events/{id}/sales-window",
+    params(("id" = Uuid, Path, description = "Event UUID")),
+    request_body = SalesWindowRequest,
+    responses(
+        (status = 200, description = "The event with its new sales window and version", body = EventDto),
+        (status = 400, description = "Malformed JSON or UUID, a missing time, or an unknown field", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 404, description = "No such event, or owned by another organizer", body = ErrorResponseDto),
+        (status = 409, description = "Event locked: it is scheduled and its sales have opened", body = ErrorResponseDto),
+        (status = 422, description = "The window breaks now < starts_at < ends_at <= event_starts_at, a time has no offset, or the event has no event_starts_at", body = ErrorResponseDto),
+        (status = 503, description = "Request timed out or the database is unavailable; see Retry-After", body = ErrorResponseDto),
+        (status = 500, description = "Internal server error", body = ErrorResponseDto)
+    ),
+    security(("bearer_auth" = [])),
+    tag = "events"
+)]
+pub async fn set_sales_window(
+    State(state): State<AppState>,
+    Authenticated(caller): Authenticated,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(request): ApiJson<SalesWindowRequest>,
+) -> Result<Json<EventDto>, AppError> {
+    Ok(Json(
+        state
+            .event_service
+            .set_sales_window(&caller, id, request)
+            .await?,
+    ))
+}
+
 /// Event routes, mounted under `/api/v1/events` and the `/events` alias.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(get_events).post(create_event))
         .route("/mine", get(get_my_events))
-        .route("/:id", get(get_event_by_id))
+        .route("/:id", get(get_event_by_id).patch(patch_event))
+        .route("/:id/sales-window", put(set_sales_window))
 }

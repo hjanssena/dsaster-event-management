@@ -5,11 +5,63 @@
 mod common;
 
 use axum::http::StatusCode;
-use serde_json::json;
+use chrono::Duration;
+use sea_orm::{ConnectionTrait, EntityTrait};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use eventManagement_api::model::event::{self, EventStatus};
 
 use common::auth::{ORGANIZER_ID, organizer_bearer};
 use common::db::TestDb;
-use common::{create_request, event_count, send};
+use common::fixtures::{days, draft, insert, now, scheduled};
+use common::{create_request, event_count, json_request, send};
+
+fn patch(id: Uuid, body: &Value) -> axum::http::Request<axum::body::Body> {
+    json_request(
+        "PATCH",
+        &format!("/api/v1/events/{id}"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        body,
+    )
+}
+
+fn window(id: Uuid, body: &Value) -> axum::http::Request<axum::body::Body> {
+    json_request(
+        "PUT",
+        &format!("/api/v1/events/{id}/sales-window"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        body,
+    )
+}
+
+fn window_body(
+    starts: chrono::DateTime<chrono::Utc>,
+    ends: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    json!({"starts_at": starts.to_rfc3339(), "ends_at": ends.to_rfc3339()})
+}
+
+/// A scheduled event whose sales opened yesterday.
+fn opened(organizer_id: Uuid) -> event::Model {
+    let now = now();
+    event::Model {
+        sale_starts_at: Some(now - days(1)),
+        sale_ends_at: Some(now + days(5)),
+        event_starts_at: Some(now + days(10)),
+        ..scheduled(organizer_id)
+    }
+}
+
+async fn stored(conn: &sea_orm::DatabaseConnection, id: Uuid) -> event::Model {
+    event::Entity::find_by_id(id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap()
+}
 
 // ==================== Create a draft ====================
 
@@ -200,4 +252,334 @@ async fn create_rejects_server_owned_and_unknown_fields() {
         );
     }
     assert_eq!(event_count(&db.conn).await, 0);
+}
+
+// ==================== Partial edits ====================
+
+#[tokio::test]
+async fn omitted_fields_stay() {
+    let db = TestDb::new().await;
+    let mut event = draft(ORGANIZER_ID);
+    event.tour = Some("World Tour".to_string());
+    let event = insert(&db.conn, event).await;
+
+    let (status, body) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"artist": "Band"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["artist"], "Band");
+    assert_eq!(body["tour"], "World Tour");
+    assert_eq!(body["name"], event.name);
+}
+
+#[tokio::test]
+async fn null_clears_an_optional_field() {
+    let db = TestDb::new().await;
+    let mut event = draft(ORGANIZER_ID);
+    event.tour = Some("World Tour".to_string());
+    event.support_acts = vec!["Opener".to_string()];
+    let event = insert(&db.conn, event).await;
+
+    let (status, body) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"tour": null, "support_acts": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["tour"].is_null());
+    assert_eq!(body["support_acts"], json!([]));
+}
+
+#[tokio::test]
+async fn null_name_is_422() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let (status, _) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"name": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+#[tokio::test]
+async fn empty_patch_is_400() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let (status, body) = send(&common::app(&db.conn), patch(event.id, &json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+    assert_eq!(stored(&db.conn, event.id).await.version, 1);
+}
+
+#[tokio::test]
+async fn patch_applies_field_limits_and_show_times() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let app = common::app(&db.conn);
+    for (body, field) in [
+        (json!({"name": "  "}), "name"),
+        (
+            json!({"poster_url": "ftp://cdn.example.com/p.jpg"}),
+            "poster_url",
+        ),
+        (
+            json!({"event_starts_at": "2099-12-01T20:00:00"}),
+            "event_starts_at",
+        ),
+        (
+            json!({"event_starts_at": "2099-12-01T20:00:00Z", "doors_open_at": "2099-12-01T21:00:00Z"}),
+            "doors_open_at",
+        ),
+    ] {
+        let (status, response) = send(&app, patch(event.id, &body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        assert!(
+            response["error"].as_str().unwrap().contains(field),
+            "{response}"
+        );
+    }
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+#[tokio::test]
+async fn show_before_the_end_of_sales_is_422() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    let earlier = event.sale_ends_at.unwrap() - Duration::hours(1);
+    let (status, _) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"event_starts_at": earlier.to_rfc3339()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+// ==================== Scheduled events stay schedulable ====================
+
+#[tokio::test]
+async fn clearing_the_artist_of_a_scheduled_event_is_422() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    let app = common::app(&db.conn);
+    for body in [json!({"artist": null}), json!({"event_starts_at": null})] {
+        let (status, _) = send(&app, patch(event.id, &body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+// ==================== Server-owned and unknown fields ====================
+
+#[tokio::test]
+async fn patch_rejects_server_owned_and_unknown_fields() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let app = common::app(&db.conn);
+    for body in [
+        json!({"status": "Scheduled"}),
+        json!({"organizer_id": Uuid::new_v4()}),
+        json!({"version": 9}),
+        json!({"id": Uuid::new_v4()}),
+        json!({"created_at": "2099-01-01T00:00:00Z"}),
+        json!({"date": "2099-01-01T00:00:00Z"}),
+    ] {
+        let (status, _) = send(&app, patch(event.id, &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+// ==================== Sales window ====================
+
+fn with_show_in_30_days(organizer_id: Uuid) -> event::Model {
+    event::Model {
+        event_starts_at: Some(now() + days(30)),
+        ..draft(organizer_id)
+    }
+}
+
+#[tokio::test]
+async fn valid_window_is_saved() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, with_show_in_30_days(ORGANIZER_ID)).await;
+    let (starts, ends) = (now() + days(1), now() + days(29));
+    let (status, body) = send(
+        &common::app(&db.conn),
+        window(event.id, &window_body(starts, ends)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["sales_window"]["starts_at"],
+        serde_json::to_value(starts).unwrap()
+    );
+    assert_eq!(
+        body["sales_window"]["ends_at"],
+        serde_json::to_value(ends).unwrap()
+    );
+    assert_eq!(body["version"], 2);
+}
+
+#[tokio::test]
+async fn window_out_of_order_is_422() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, with_show_in_30_days(ORGANIZER_ID)).await;
+    let app = common::app(&db.conn);
+    let now = now();
+    for (starts, ends) in [
+        (now - Duration::hours(1), now + days(2)),
+        (now + days(3), now + days(2)),
+        (now + days(3), now + days(31)),
+    ] {
+        let (status, _) = send(&app, window(event.id, &window_body(starts, ends))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{starts} {ends}");
+    }
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+#[tokio::test]
+async fn window_without_a_show_start_is_422() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let (status, body) = send(
+        &common::app(&db.conn),
+        window(event.id, &window_body(now() + days(1), now() + days(2))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("event_starts_at"));
+}
+
+#[tokio::test]
+async fn window_missing_a_time_is_400() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, with_show_in_30_days(ORGANIZER_ID)).await;
+    let (status, _) = send(
+        &common::app(&db.conn),
+        window(
+            event.id,
+            &json!({"starts_at": (now() + days(1)).to_rfc3339()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ==================== Locked after sales open ====================
+
+#[tokio::test]
+async fn edits_after_sales_open_are_409() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, opened(ORGANIZER_ID)).await;
+    let app = common::app(&db.conn);
+
+    let (status, body) = send(
+        &app,
+        patch(event.id, &json!({"description": "Late change"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("locked"));
+
+    let (status, _) = send(
+        &app,
+        window(event.id, &window_body(now() + days(1), now() + days(2))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The lock wins over an invalid body.
+    let (status, _) = send(&app, patch(event.id, &json!({"name": null}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+#[tokio::test]
+async fn edit_racing_the_opening_is_409_by_the_database_clock() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    db.conn
+        .execute_unprepared(&format!(
+            "UPDATE events SET sale_starts_at = now() + interval '1 second' WHERE id = '{}'",
+            event.id
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    let (status, _) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"description": "Too late"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored(&db.conn, event.id).await.version, event.version);
+}
+
+#[tokio::test]
+async fn draft_past_its_window_stays_editable() {
+    let db = TestDb::new().await;
+    let now = now();
+    let event = insert(
+        &db.conn,
+        event::Model {
+            event_starts_at: Some(now + days(10)),
+            sale_starts_at: Some(now - days(2)),
+            sale_ends_at: Some(now + days(5)),
+            ..draft(ORGANIZER_ID)
+        },
+    )
+    .await;
+    assert_eq!(event.status, EventStatus::Draft);
+    let (status, _) = send(
+        &common::app(&db.conn),
+        patch(event.id, &json!({"artist": "Band"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// ==================== Versions ====================
+
+#[tokio::test]
+async fn each_change_increments_the_version_once() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let (_, created) = send(
+        &app,
+        create_request(&organizer_bearer(ORGANIZER_ID), &json!({"name": "Show"})),
+    )
+    .await;
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+
+    let (_, first) = send(&app, patch(id, &json!({"artist": "Band"}))).await;
+    let (_, second) = send(&app, patch(id, &json!({"artist": "Band"}))).await;
+    assert_eq!(created["version"], 1);
+    assert_eq!(first["version"], 2);
+    assert_eq!(second["version"], 3);
+
+    let (status, _) = send(&app, patch(id, &json!({"name": null}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stored(&db.conn, id).await.version, 3);
+}
+
+// ==================== Unknown events ====================
+
+#[tokio::test]
+async fn patching_an_unknown_id_is_404() {
+    let db = TestDb::new().await;
+    let id = Uuid::new_v4();
+    let (status, body) = send(
+        &common::app(&db.conn),
+        patch(id, &json!({"artist": "Band"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], format!("Event with ID {id} not found"));
 }

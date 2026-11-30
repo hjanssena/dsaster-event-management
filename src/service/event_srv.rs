@@ -11,10 +11,12 @@ use crate::config::PaginationConfig;
 use crate::core::error::AppError;
 use crate::model::dtos::{
     CreateEventRequest, EventDto, EventSummaryDto, MyEventSummaryDto, MyEventsQuery,
-    PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse, PublicEventsQuery,
+    PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse, PatchEventRequest,
+    PublicEventsQuery, SalesWindowRequest,
 };
 use crate::repository::{
-    CreateOutcome, EventRepository, IdempotencyRecord, NewEvent, PublishedFilter,
+    CreateOutcome, Decide, Decision, EditOutcome, EventRepository, EventUpdate, IdempotencyRecord,
+    NewEvent, PublishedFilter,
 };
 use crate::service::Identity;
 use crate::service::event_rules::{self, ShowDetails};
@@ -152,6 +154,57 @@ impl EventService {
             return Err(Self::not_found(id));
         }
         Ok(EventDto::from_models(event, zones))
+    }
+
+    /// Runs an edit of the caller's event and maps its outcome: `404` for no such
+    /// event of the caller, `409` once sales opened (C5).
+    async fn edit(
+        &self,
+        caller: &Identity,
+        id: Uuid,
+        decide: Decide,
+    ) -> Result<EventDto, AppError> {
+        Self::require_organizer(caller)?;
+        match self.repo.update_event(id, caller.id, decide).await? {
+            EditOutcome::Updated(event, zones) => Ok(EventDto::from_models(*event, zones)),
+            EditOutcome::NotFound => Err(Self::not_found(id)),
+            EditOutcome::Locked => Err(AppError::Conflict(
+                "Event locked: its sales have opened".to_string(),
+            )),
+        }
+    }
+
+    /// Edits show details (C1). Fields left out stay; `null` clears optional ones.
+    pub async fn patch_event(
+        &self,
+        caller: &Identity,
+        id: Uuid,
+        request: PatchEventRequest,
+    ) -> Result<EventDto, AppError> {
+        let decide: Decide = Box::new(move |current, _zones| {
+            let change = event_rules::validate_patch(&request, current)?;
+            Ok(Decision::Apply(Box::new(change.into())))
+        });
+        self.edit(caller, id, decide).await
+    }
+
+    /// Sets the sales window (C3), checked against the server clock.
+    pub async fn set_sales_window(
+        &self,
+        caller: &Identity,
+        id: Uuid,
+        request: SalesWindowRequest,
+    ) -> Result<EventDto, AppError> {
+        let decide: Decide = Box::new(move |current, _zones| {
+            let (starts_at, ends_at) =
+                event_rules::validate_sales_window(&request, current, chrono::Utc::now())?;
+            Ok(Decision::Apply(Box::new(EventUpdate {
+                sale_starts_at: Some(starts_at),
+                sale_ends_at: Some(ends_at),
+                ..EventUpdate::default()
+            })))
+        });
+        self.edit(caller, id, decide).await
     }
 
     /// The public list: published events whose show has not started, soonest first.

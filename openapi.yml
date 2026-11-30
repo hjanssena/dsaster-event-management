@@ -314,6 +314,165 @@ paths:
       security:
       - {}
       - bearer_auth: []
+    patch:
+      tags:
+      - events
+      summary: Edit show details.
+      description: |-
+        Requires the owner's organizer token. Fields left out stay as they are; `null`
+        clears an optional field. Locked with 409 once a scheduled event's sales open.
+      operationId: patch_event
+      parameters:
+      - name: id
+        in: path
+        description: Event UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchEventRequest'
+        required: true
+      responses:
+        '200':
+          description: The event after the edit, with its new version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventDto'
+        '400':
+          description: Malformed JSON or UUID, an empty body, or a server-owned or unknown field
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '401':
+          description: Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '403':
+          description: The token's role is not ORGANIZER
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '404':
+          description: No such event, or owned by another organizer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '409':
+          description: 'Event locked: it is scheduled and its sales have opened'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '422':
+          description: A field breaks its limit, a time has no offset, doors open after the show, the show starts before sales end, or a scheduled event loses its artist or show start
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '503':
+          description: Request timed out or the database is unavailable; see Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+      security:
+      - bearer_auth: []
+  /api/v1/events/{id}/sales-window:
+    put:
+      tags:
+      - events
+      summary: Set the sales window.
+      description: |-
+        Requires the owner's organizer token. Both times are required and must satisfy
+        now < starts_at < ends_at <= event_starts_at, by the server clock.
+      operationId: set_sales_window
+      parameters:
+      - name: id
+        in: path
+        description: Event UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SalesWindowRequest'
+        required: true
+      responses:
+        '200':
+          description: The event with its new sales window and version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventDto'
+        '400':
+          description: Malformed JSON or UUID, a missing time, or an unknown field
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '401':
+          description: Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '403':
+          description: The token's role is not ORGANIZER
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '404':
+          description: No such event, or owned by another organizer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '409':
+          description: 'Event locked: it is scheduled and its sales have opened'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '422':
+          description: The window breaks now < starts_at < ends_at <= event_starts_at, a time has no offset, or the event has no event_starts_at
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '503':
+          description: Request timed out or the database is unavailable; see Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+      security:
+      - bearer_auth: []
   /health:
     get:
       tags:
@@ -665,6 +824,49 @@ components:
           format: int64
           description: Pages for this page size. Zero when no events match.
           minimum: 0
+    PatchEventRequest:
+      type: object
+      description: |-
+        Body of `PATCH /api/v1/events/{id}`. Fields left out stay as they are; `null`
+        clears an optional field. Any other field, including server-owned ones, gets `400`.
+      properties:
+        artist:
+          type: string
+          description: Headliner, 1–200 characters. Cannot be cleared on a `Scheduled` event.
+          nullable: true
+        description:
+          type: string
+          description: Free text, at most 5,000 characters.
+          nullable: true
+        doors_open_at:
+          type: string
+          format: date-time
+          description: 'When doors open: RFC 3339 with an offset.'
+          nullable: true
+        event_starts_at:
+          type: string
+          format: date-time
+          description: 'When the show starts: RFC 3339 with an offset. Cannot be cleared on a `Scheduled` event.'
+          nullable: true
+        name:
+          type: string
+          description: Event name, 1–200 characters. Cannot be cleared.
+          nullable: true
+        poster_url:
+          type: string
+          description: Absolute `https://` URL, at most 2,048 characters.
+          nullable: true
+        support_acts:
+          type: array
+          items:
+            type: string
+          description: 'Opening acts in billing order: at most 20, each 1–200 characters. `null` clears them.'
+          nullable: true
+        tour:
+          type: string
+          description: Tour name, 1–200 characters.
+          nullable: true
+      additionalProperties: false
     SalesWindowDto:
       type: object
       description: When tickets are on sale. Both times are UTC.
@@ -680,6 +882,24 @@ components:
           type: string
           format: date-time
           description: When sales open. Edits are locked from this moment once the event is scheduled (C5).
+    SalesWindowRequest:
+      type: object
+      description: Body of `PUT /api/v1/events/{id}/sales-window`. Both times are required.
+      required:
+      - starts_at
+      - ends_at
+      properties:
+        ends_at:
+          type: string
+          format: date-time
+          description: 'When sales close: RFC 3339 with an offset, after `starts_at` and not after the show starts.'
+          example: 2099-07-15T18:00:00-06:00
+        starts_at:
+          type: string
+          format: date-time
+          description: 'When sales open: RFC 3339 with an offset, later than now.'
+          example: 2099-07-01T10:00:00-06:00
+      additionalProperties: false
     ZoneDto:
       type: object
       description: A priced zone of the event's venue seat map.

@@ -49,13 +49,22 @@ pub struct DetailsChange {
     pub poster_url: Option<Option<String>>,
 }
 
-/// Active zones of an event, for the scheduling checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZoneSummary {
-    /// Zones not soft-deleted.
-    pub active: u64,
-    /// Active zones without a price.
-    pub unpriced: u64,
+pub use crate::repository::ZoneSummary;
+
+impl From<DetailsChange> for crate::repository::EventUpdate {
+    fn from(change: DetailsChange) -> Self {
+        crate::repository::EventUpdate {
+            name: change.name,
+            artist: change.artist,
+            tour: change.tour,
+            support_acts: change.support_acts,
+            event_starts_at: change.event_starts_at,
+            doors_open_at: change.doors_open_at,
+            description: change.description,
+            poster_url: change.poster_url,
+            ..Default::default()
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> AppError {

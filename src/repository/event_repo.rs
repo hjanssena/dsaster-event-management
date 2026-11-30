@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
-    TransactionTrait, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionTrait, sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -67,6 +67,57 @@ pub enum CreateOutcome {
     Mismatch,
 }
 
+/// Active zones of an event, for the scheduling checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZoneSummary {
+    /// Zones not soft-deleted.
+    pub active: u64,
+    /// Active zones without a price.
+    pub unpriced: u64,
+}
+
+/// Column changes of an accepted edit. `None` leaves a column as it is; for
+/// nullable columns, `Some(None)` clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventUpdate {
+    pub name: Option<String>,
+    pub artist: Option<Option<String>>,
+    pub tour: Option<Option<String>>,
+    pub support_acts: Option<Vec<String>>,
+    pub event_starts_at: Option<Option<DateTime<Utc>>>,
+    pub doors_open_at: Option<Option<DateTime<Utc>>>,
+    pub description: Option<Option<String>>,
+    pub poster_url: Option<Option<String>>,
+    pub sale_starts_at: Option<DateTime<Utc>>,
+    pub sale_ends_at: Option<DateTime<Utc>>,
+    /// Scheduling: `Draft` to `Scheduled`. The update then also requires `status = 'Draft'`.
+    pub schedule: bool,
+}
+
+/// What the service decided for an editable event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Apply these changes and increment `version`.
+    Apply(Box<EventUpdate>),
+    /// Change nothing and return the event as it is.
+    Unchanged,
+}
+
+/// Decides an edit from the event, read under its row lock, and its zones. An error
+/// rolls the edit back.
+pub type Decide = Box<dyn FnOnce(&event::Model, ZoneSummary) -> Result<Decision, AppError> + Send>;
+
+/// What an edit did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// The event after the edit, with its active zones.
+    Updated(Box<event::Model>, Vec<event_pricing_tier::Model>),
+    /// No such event for this organizer.
+    NotFound,
+    /// The event is `Scheduled` and its sales have opened (C5).
+    Locked,
+}
+
 #[async_trait]
 pub trait EventRepository: Send + Sync {
     /// An event and its active zones (soft-deleted zones excluded), whatever its state.
@@ -92,6 +143,16 @@ pub trait EventRepository: Send + Sync {
         idempotency: IdempotencyRecord,
         new: NewEvent,
     ) -> Result<CreateOutcome, AppError>;
+
+    /// Edits an event of `organizer_id` in one transaction: row lock, sale lock by
+    /// the database clock, `decide`, conditional update with the version increment
+    /// (design §3, ADR-002, ADR-004).
+    async fn update_event(
+        &self,
+        id: Uuid,
+        organizer_id: Uuid,
+        decide: Decide,
+    ) -> Result<EditOutcome, AppError>;
 
     /// The organizer's events in any state, most recently updated first.
     async fn list_by_organizer(
@@ -119,6 +180,19 @@ fn offset(page: u64, per_page: u64) -> u64 {
     page.saturating_sub(1).saturating_mul(per_page)
 }
 
+/// The active zones of an event, in the order reads use.
+async fn active_zones<C: ConnectionTrait>(
+    conn: &C,
+    event_id: Uuid,
+) -> Result<Vec<event_pricing_tier::Model>, AppError> {
+    Ok(event_pricing_tier::Entity::find()
+        .filter(event_pricing_tier::Column::EventId.eq(event_id))
+        .filter(event_pricing_tier::Column::DeletedAt.is_null())
+        .order_by_asc(event_pricing_tier::Column::VenueZoneId)
+        .all(conn)
+        .await?)
+}
+
 #[derive(Debug, FromQueryResult)]
 struct MinPrice {
     event_id: Uuid,
@@ -136,12 +210,7 @@ impl EventRepository for SeaOrmEventRepository {
         };
         // Every read of zone prices ignores soft-deleted rows (data model §2). The
         // contract gives zones no order; `venue_zone_id` keeps it stable.
-        let zones = event_pricing_tier::Entity::find()
-            .filter(event_pricing_tier::Column::EventId.eq(id))
-            .filter(event_pricing_tier::Column::DeletedAt.is_null())
-            .order_by_asc(event_pricing_tier::Column::VenueZoneId)
-            .all(&self.db)
-            .await?;
+        let zones = active_zones(&self.db, id).await?;
         Ok(Some((event, zones)))
     }
 
@@ -297,6 +366,120 @@ impl EventRepository for SeaOrmEventRepository {
         Err(AppError::service_unavailable(
             "The create with this Idempotency-Key is still being retried",
         ))
+    }
+
+    async fn update_event(
+        &self,
+        id: Uuid,
+        organizer_id: Uuid,
+        decide: Decide,
+    ) -> Result<EditOutcome, AppError> {
+        let txn = self.db.begin().await?;
+
+        // 1. Row lock, and whether the sale lock allows edits, by the database clock.
+        let Some(row) = txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT *, (status = 'Draft' OR sale_starts_at > now()) AS editable \
+                 FROM events WHERE id = $1 AND organizer_id = $2 FOR UPDATE",
+                [id.into(), organizer_id.into()],
+            ))
+            .await?
+        else {
+            return Ok(EditOutcome::NotFound);
+        };
+        let current = event::Model::from_query_result(&row, "")?;
+        let editable: bool = row.try_get("", "editable")?;
+        if !editable {
+            return Ok(EditOutcome::Locked);
+        }
+
+        // 2. Active zones, for the scheduling checks.
+        let zones_row = txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT count(*) AS active, count(*) FILTER (WHERE price IS NULL) AS unpriced \
+                 FROM event_pricing_tiers WHERE event_id = $1 AND deleted_at IS NULL",
+                [id.into()],
+            ))
+            .await?
+            .ok_or_else(|| AppError::InternalServerError("zone count returned no row".into()))?;
+        let summary = ZoneSummary {
+            active: u64::try_from(zones_row.try_get::<i64>("", "active")?).unwrap_or(0),
+            unpriced: u64::try_from(zones_row.try_get::<i64>("", "unpriced")?).unwrap_or(0),
+        };
+
+        // 3. The service's decision; an error rolls back.
+        let update = match decide(&current, summary)? {
+            Decision::Unchanged => {
+                let zones = active_zones(&txn, id).await?;
+                txn.commit().await?;
+                return Ok(EditOutcome::Updated(Box::new(current), zones));
+            }
+            Decision::Apply(update) => *update,
+        };
+
+        // 4. The lock check and the write are one statement (ADR-002).
+        let schedule = update.schedule;
+        let mut changes = <event::ActiveModel as Default>::default();
+        if let Some(name) = update.name {
+            changes.name = Set(name);
+        }
+        if let Some(artist) = update.artist {
+            changes.artist = Set(artist);
+        }
+        if let Some(tour) = update.tour {
+            changes.tour = Set(tour);
+        }
+        if let Some(acts) = update.support_acts {
+            changes.support_acts = Set(acts);
+        }
+        if let Some(starts) = update.event_starts_at {
+            changes.event_starts_at = Set(starts);
+        }
+        if let Some(doors) = update.doors_open_at {
+            changes.doors_open_at = Set(doors);
+        }
+        if let Some(description) = update.description {
+            changes.description = Set(description);
+        }
+        if let Some(url) = update.poster_url {
+            changes.poster_url = Set(url);
+        }
+        if let Some(starts) = update.sale_starts_at {
+            changes.sale_starts_at = Set(Some(starts));
+        }
+        if let Some(ends) = update.sale_ends_at {
+            changes.sale_ends_at = Set(Some(ends));
+        }
+        if schedule {
+            changes.status = Set(EventStatus::Scheduled);
+        }
+        let mut query = event::Entity::update_many()
+            .set(changes)
+            .col_expr(
+                event::Column::Version,
+                Expr::col(event::Column::Version).add(1),
+            )
+            .col_expr(event::Column::UpdatedAt, Expr::current_timestamp().into())
+            .filter(event::Column::Id.eq(id))
+            .filter(
+                Condition::any()
+                    .add(event::Column::Status.eq(EventStatus::Draft))
+                    .add(Expr::col(event::Column::SaleStartsAt).gt(Expr::current_timestamp())),
+            );
+        if schedule {
+            query = query.filter(event::Column::Status.eq(EventStatus::Draft));
+        }
+        let Some(updated) = query.exec_with_returning(&txn).await?.into_iter().next() else {
+            // The database clock passed sale_starts_at since step 1.
+            return Ok(EditOutcome::Locked);
+        };
+
+        // 7. Commit and return the event with its active zones.
+        let zones = active_zones(&txn, id).await?;
+        txn.commit().await?;
+        Ok(EditOutcome::Updated(Box::new(updated), zones))
     }
 
     async fn list_by_organizer(

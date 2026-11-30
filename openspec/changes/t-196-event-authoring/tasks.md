@@ -32,7 +32,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 3. Edit path and sales window
 
-- [ ] 3.1 Add `EventRepository::update_event` with the row lock, the lock check, the conditional `UPDATE` and the version increment (design §3, steps 1–4 and 7).
+- [x] 3.1 Add `EventRepository::update_event` with the row lock, the lock check, the conditional `UPDATE` and the version increment (design §3, steps 1–4 and 7).
   - Add `EventService::patch_event` and `set_sales_window`, and the `PATCH /:id` and `PUT /:id/sales-window` handlers.
   - Update utoipa and regenerate `openapi.yml`.
   - Verify with database tests in `tests/authoring_test.rs`:
