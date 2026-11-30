@@ -501,10 +501,8 @@ async fn events_accept_an_organizer_that_is_not_a_partner() {
     assert!(!organizer_fk_exists(&db.conn).await);
     db.conn
         .execute_unprepared(&format!(
-            "INSERT INTO events (id, organizer_id, venue_id, name, event_type, age_policy, \
-             status, created_at, updated_at) \
-             VALUES ('{}', '{}', '{}', 'Event', 'Concert', 'All ages', 'Scheduled', now(), now())",
-            Uuid::new_v4(),
+            "INSERT INTO events (id, organizer_id, name, status, version, created_at, updated_at) \
+             VALUES ('{}', '{}', 'Event', 'Draft', 1, now(), now())",
             Uuid::new_v4(),
             Uuid::new_v4()
         ))
@@ -517,6 +515,6 @@ async fn rolling_back_the_migration_restores_the_organizer_key() {
     use eventManagement_api::migration::{Migrator, MigratorTrait};
     let db = common::db::TestDb::new().await;
 
-    Migrator::down(&db.conn, Some(1)).await.unwrap();
+    Migrator::down(&db.conn, Some(2)).await.unwrap();
     assert!(organizer_fk_exists(&db.conn).await);
 }
