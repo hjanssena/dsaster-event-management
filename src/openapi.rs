@@ -65,6 +65,7 @@ Every error returns a JSON body with an `error` message.
         crate::api::event_api::create_event,
         crate::api::event_api::patch_event,
         crate::api::event_api::set_sales_window,
+        crate::api::event_api::schedule_event,
     ),
     components(
         schemas(

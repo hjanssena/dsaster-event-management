@@ -43,6 +43,7 @@ fn changes() -> Vec<(&'static str, &'static str, serde_json::Value)> {
                 "ends_at": (now + common::fixtures::days(2)).to_rfc3339()
             }),
         ),
+        ("POST", "/schedule", serde_json::Value::Null),
     ]
 }
 

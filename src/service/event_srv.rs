@@ -14,6 +14,7 @@ use crate::model::dtos::{
     PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse, PatchEventRequest,
     PublicEventsQuery, SalesWindowRequest,
 };
+use crate::model::event::EventStatus;
 use crate::repository::{
     CreateOutcome, Decide, Decision, EditOutcome, EventRepository, EventUpdate, IdempotencyRecord,
     NewEvent, PublishedFilter,
@@ -60,7 +61,6 @@ pub struct EventService {
     repo: Arc<dyn EventRepository>,
     pagination: PaginationConfig,
     /// `EVENT_VISIBILITY_LEAD_DAYS`: days before sales open when an event is published (C6).
-    #[allow(dead_code)] // Read by the publication step of the edit path.
     visibility_lead_days: u32,
     /// `IDEMPOTENCY_KEY_TTL_HOURS`, in whole hours.
     idempotency_ttl_hours: i32,
@@ -165,7 +165,11 @@ impl EventService {
         decide: Decide,
     ) -> Result<EventDto, AppError> {
         Self::require_organizer(caller)?;
-        match self.repo.update_event(id, caller.id, decide).await? {
+        match self
+            .repo
+            .update_event(id, caller.id, self.visibility_lead_days, decide)
+            .await?
+        {
             EditOutcome::Updated(event, zones) => Ok(EventDto::from_models(*event, zones)),
             EditOutcome::NotFound => Err(Self::not_found(id)),
             EditOutcome::Locked => Err(AppError::Conflict(
@@ -201,6 +205,22 @@ impl EventService {
             Ok(Decision::Apply(Box::new(EventUpdate {
                 sale_starts_at: Some(starts_at),
                 sale_ends_at: Some(ends_at),
+                ..EventUpdate::default()
+            })))
+        });
+        self.edit(caller, id, decide).await
+    }
+
+    /// Schedules a draft when every C4 check passes. An event that is already
+    /// `Scheduled` is returned unchanged until its sales open (C4, C5).
+    pub async fn schedule_event(&self, caller: &Identity, id: Uuid) -> Result<EventDto, AppError> {
+        let decide: Decide = Box::new(move |current, zones| {
+            if current.status == EventStatus::Scheduled {
+                return Ok(Decision::Unchanged);
+            }
+            event_rules::check_schedulable(current, zones, chrono::Utc::now())?;
+            Ok(Decision::Apply(Box::new(EventUpdate {
+                schedule: true,
                 ..EventUpdate::default()
             })))
         });

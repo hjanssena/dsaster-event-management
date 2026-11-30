@@ -286,6 +286,35 @@ impl EventDto {
     }
 }
 
+/// A lifecycle message: the envelope stored in the outbox and sent to
+/// `events.lifecycle` (contract, "Message").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventMessage {
+    /// `EventPublished` or `EventUpdated`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Same as the Kafka key and `event.id`.
+    pub event_id: Uuid,
+    /// Same as `event.version`.
+    pub version: i32,
+    /// When the change was committed (UTC).
+    pub occurred_at: DateTime<Utc>,
+    /// The full event at that version.
+    pub event: EventDto,
+}
+
+impl EventMessage {
+    pub fn new(kind: &str, event: EventDto, occurred_at: DateTime<Utc>) -> Self {
+        EventMessage {
+            kind: kind.to_string(),
+            event_id: event.id,
+            version: event.version,
+            occurred_at,
+            event,
+        }
+    }
+}
+
 /// An item of the public list.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct EventSummaryDto {

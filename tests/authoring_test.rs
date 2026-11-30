@@ -14,7 +14,7 @@ use eventManagement_api::model::event::{self, EventStatus};
 
 use common::auth::{ORGANIZER_ID, organizer_bearer};
 use common::db::TestDb;
-use common::fixtures::{days, draft, insert, now, scheduled};
+use common::fixtures::{days, draft, insert, now, scheduled, zone};
 use common::{create_request, event_count, json_request, send};
 
 fn patch(id: Uuid, body: &Value) -> axum::http::Request<axum::body::Body> {
@@ -582,4 +582,150 @@ async fn patching_an_unknown_id_is_404() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], format!("Event with ID {id} not found"));
+}
+
+// ==================== Scheduling ====================
+
+fn schedule(id: Uuid) -> axum::http::Request<axum::body::Body> {
+    json_request(
+        "POST",
+        &format!("/api/v1/events/{id}/schedule"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        &Value::Null,
+    )
+}
+
+/// A draft that passes every scheduling check except zones, whose sales start in
+/// 15 days (after the 10-day visibility lead time).
+fn complete_draft(organizer_id: Uuid) -> event::Model {
+    event::Model {
+        status: EventStatus::Draft,
+        version: 1,
+        ..scheduled(organizer_id)
+    }
+}
+
+async fn with_priced_zones(
+    conn: &sea_orm::DatabaseConnection,
+    event: event::Model,
+) -> event::Model {
+    let event = insert(conn, event).await;
+    zone(conn, event.id, "z-pit", Some(65000), false).await;
+    zone(conn, event.id, "z-upper", Some(30000), false).await;
+    event
+}
+
+#[tokio::test]
+async fn complete_draft_is_scheduled() {
+    let db = TestDb::new().await;
+    let event = with_priced_zones(&db.conn, complete_draft(ORGANIZER_ID)).await;
+    let (status, body) = send(&common::app(&db.conn), schedule(event.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "Scheduled");
+    assert_eq!(body["version"], 2);
+    assert_eq!(body["zones"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn each_failing_check_is_422_and_the_event_stays_a_draft() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let now = now();
+    let cases: Vec<(event::Model, bool, &str)> = vec![
+        (
+            event::Model {
+                artist: None,
+                ..complete_draft(ORGANIZER_ID)
+            },
+            true,
+            "artist is required to schedule",
+        ),
+        (
+            event::Model {
+                event_starts_at: None,
+                ..complete_draft(ORGANIZER_ID)
+            },
+            true,
+            "event_starts_at is required to schedule",
+        ),
+        (
+            event::Model {
+                venue_id: None,
+                venue_map_version: None,
+                ..complete_draft(ORGANIZER_ID)
+            },
+            true,
+            "a venue is required to schedule",
+        ),
+        (
+            complete_draft(ORGANIZER_ID),
+            false,
+            "the venue has no zones to price",
+        ),
+        (
+            event::Model {
+                sale_starts_at: None,
+                sale_ends_at: None,
+                ..complete_draft(ORGANIZER_ID)
+            },
+            true,
+            "a sales window is required to schedule",
+        ),
+        (
+            event::Model {
+                sale_starts_at: Some(now - days(1)),
+                ..complete_draft(ORGANIZER_ID)
+            },
+            true,
+            "the sales window has already opened",
+        ),
+    ];
+    for (event, priced, expected) in cases {
+        let event = if priced {
+            with_priced_zones(&db.conn, event).await
+        } else {
+            insert(&db.conn, event).await
+        };
+        let (status, body) = send(&app, schedule(event.id)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{expected}");
+        assert_eq!(body["error"], expected);
+        assert_eq!(stored(&db.conn, event.id).await, event, "{expected}");
+    }
+
+    // One unpriced zone among priced ones.
+    let event = with_priced_zones(&db.conn, complete_draft(ORGANIZER_ID)).await;
+    zone(&db.conn, event.id, "z-floor", None, false).await;
+    let (status, body) = send(&app, schedule(event.id)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"], "every zone needs a price");
+}
+
+#[tokio::test]
+async fn soft_deleted_zones_do_not_count() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, complete_draft(ORGANIZER_ID)).await;
+    zone(&db.conn, event.id, "z-old", Some(1000), true).await;
+    let (status, body) = send(&common::app(&db.conn), schedule(event.id)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"], "the venue has no zones to price");
+}
+
+#[tokio::test]
+async fn scheduling_again_is_a_no_op() {
+    let db = TestDb::new().await;
+    let event = with_priced_zones(&db.conn, scheduled(ORGANIZER_ID)).await;
+    let (status, body) = send(&common::app(&db.conn), schedule(event.id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["version"], event.version);
+    assert_eq!(stored(&db.conn, event.id).await, event);
+}
+
+#[tokio::test]
+async fn scheduling_after_sales_opened_is_409() {
+    let db = TestDb::new().await;
+    let event = with_priced_zones(&db.conn, opened(ORGANIZER_ID)).await;
+    let (status, _) = send(&common::app(&db.conn), schedule(event.id)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stored(&db.conn, event.id).await, event);
 }

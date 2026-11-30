@@ -49,7 +49,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 4. Scheduling and publication
 
-- [ ] 4.1 Add publication and outbox writes to the edit path (design §3 steps 5–6, design §4), `EventService::schedule_event` and the `POST /:id/schedule` handler.
+- [x] 4.1 Add publication and outbox writes to the edit path (design §3 steps 5–6, design §4), `EventService::schedule_event` and the `POST /:id/schedule` handler.
   - Update utoipa and regenerate `openapi.yml`.
   - Verify with database tests:
     - `tests/authoring_test.rs`: "Schedule only when every check passes" (complete draft, each failing check, no zones), "Scheduling again is a no-op", and scheduling after sales opened gets `409`

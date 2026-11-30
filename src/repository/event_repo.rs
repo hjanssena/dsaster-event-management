@@ -12,9 +12,9 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::core::error::AppError;
-use crate::model::dtos::EventDto;
+use crate::model::dtos::{EventDto, EventMessage};
 use crate::model::event::{self, EventStatus};
-use crate::model::{event_pricing_tier, idempotency_key};
+use crate::model::{event_pricing_tier, idempotency_key, outbox};
 
 /// Filters of the public list, combined with the visibility rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,6 +151,7 @@ pub trait EventRepository: Send + Sync {
         &self,
         id: Uuid,
         organizer_id: Uuid,
+        visibility_lead_days: u32,
         decide: Decide,
     ) -> Result<EditOutcome, AppError>;
 
@@ -372,6 +373,7 @@ impl EventRepository for SeaOrmEventRepository {
         &self,
         id: Uuid,
         organizer_id: Uuid,
+        visibility_lead_days: u32,
         decide: Decide,
     ) -> Result<EditOutcome, AppError> {
         let txn = self.db.begin().await?;
@@ -476,10 +478,60 @@ impl EventRepository for SeaOrmEventRepository {
             return Ok(EditOutcome::Locked);
         };
 
-        // 7. Commit and return the event with its active zones.
+        // 5. A scheduled event that reached its visibility moment is published by
+        //    this request, without a second version increment (ADR-003).
+        let published_now =
+            if updated.status == EventStatus::Scheduled && updated.published_at.is_none() {
+                let lead_days = i32::try_from(visibility_lead_days).unwrap_or(i32::MAX);
+                match txn
+                    .query_one(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "UPDATE events SET published_at = now() \
+                     WHERE id = $1 AND status = 'Scheduled' AND published_at IS NULL \
+                     AND sale_starts_at <= now() + make_interval(hours => 24 * $2) \
+                     RETURNING *",
+                        [id.into(), lead_days.into()],
+                    ))
+                    .await?
+                {
+                    Some(row) => Some(event::Model::from_query_result(&row, "")?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+        // 6. The outbox row, decided from this edit's own rows (ADR-004).
         let zones = active_zones(&txn, id).await?;
+        let (event, message) = match published_now {
+            Some(published) => {
+                let occurred_at = published.published_at.unwrap_or(published.updated_at);
+                (published, Some((outbox::EVENT_PUBLISHED, occurred_at)))
+            }
+            None if updated.published_at.is_some() => {
+                let occurred_at = updated.updated_at;
+                (updated, Some((outbox::EVENT_UPDATED, occurred_at)))
+            }
+            None => (updated, None),
+        };
+        if let Some((kind, occurred_at)) = message {
+            let dto = EventDto::from_models(event.clone(), zones.clone());
+            let payload = serde_json::to_value(EventMessage::new(kind, dto, occurred_at))
+                .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+            outbox::ActiveModel {
+                event_id: Set(event.id),
+                kind: Set(kind.to_string()),
+                version: Set(event.version),
+                payload: Set(payload),
+                ..Default::default()
+            }
+            .insert(&txn)
+            .await?;
+        }
+
+        // 7. Commit and return the event with its active zones.
         txn.commit().await?;
-        Ok(EditOutcome::Updated(Box::new(updated), zones))
+        Ok(EditOutcome::Updated(Box::new(event), zones))
     }
 
     async fn list_by_organizer(

@@ -221,6 +221,39 @@ pub async fn set_sales_window(
     ))
 }
 
+/// Schedule an event.
+///
+/// Requires the owner's organizer token. Moves a draft to Scheduled when it has an
+/// artist, a show start, a venue with every zone priced, and a sales window that has
+/// not opened; otherwise 422 names the first failing check. If the sales window
+/// opens within EVENT_VISIBILITY_LEAD_DAYS, the event is published at once. An
+/// event that is already Scheduled is returned unchanged until its sales open.
+#[utoipa::path(
+    post,
+    path = "/api/v1/events/{id}/schedule",
+    params(("id" = Uuid, Path, description = "Event UUID")),
+    responses(
+        (status = 200, description = "The scheduled event, published if its visibility moment has passed", body = EventDto),
+        (status = 400, description = "Malformed event UUID", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 404, description = "No such event, or owned by another organizer", body = ErrorResponseDto),
+        (status = 409, description = "Already scheduled and its sales have opened", body = ErrorResponseDto),
+        (status = 422, description = "A scheduling check failed; the error names the first one", body = ErrorResponseDto),
+        (status = 503, description = "Request timed out or the database is unavailable; see Retry-After", body = ErrorResponseDto),
+        (status = 500, description = "Internal server error", body = ErrorResponseDto)
+    ),
+    security(("bearer_auth" = [])),
+    tag = "events"
+)]
+pub async fn schedule_event(
+    State(state): State<AppState>,
+    Authenticated(caller): Authenticated,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<EventDto>, AppError> {
+    Ok(Json(state.event_service.schedule_event(&caller, id).await?))
+}
+
 /// Event routes, mounted under `/api/v1/events` and the `/events` alias.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -228,4 +261,5 @@ pub fn routes() -> Router<AppState> {
         .route("/mine", get(get_my_events))
         .route("/:id", get(get_event_by_id).patch(patch_event))
         .route("/:id/sales-window", put(set_sales_window))
+        .route("/:id/schedule", axum::routing::post(schedule_event))
 }
