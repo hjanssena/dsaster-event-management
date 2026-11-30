@@ -129,6 +129,7 @@ Retry only on a timeout, `429` or `503`, with exponential backoff and jitter, an
 | Order | Ordered per event, because all of an event's messages share a key and a single relay sends them |
 | Delivery | At least once. Expect repeats. |
 | Groups | `booking-service`, `search-service` |
+| Retention | 7 days, not compacted. On first start, or after a longer stop, load current state from the public endpoints first. |
 
 ```json
 {
@@ -153,6 +154,7 @@ Nothing is sent for drafts or for scheduled events that are not public yet. Afte
 2. Drop a message whose `version` is less than or equal to it.
 3. Otherwise replace your whole copy with `event`. Every message is the full state, so treat both types as an upsert.
 4. Use `type` only for one-time side effects, such as announcing a new event.
+5. The topic does not keep every event's latest state: start from `GET /api/v1/events`, then apply messages.
 
 ### Timing
 
@@ -165,4 +167,3 @@ A message arrives up to about 61 seconds after the event becomes public (`EVENT_
 These affect consumers. Details in [open questions](contract-event-service.md#open-questions).
 
 - Venue Service has no time zone, and every venue endpoint needs a token (the seat map only `VENUE_OWNER` or `ORGANIZER`). So fans, Search Service and Booking Service cannot read venue names or seats from it today, even though the seats themselves are settled (`venue_map_version`).
-- Topic retention: log compaction is planned, so a new consumer can rebuild state from the topic.

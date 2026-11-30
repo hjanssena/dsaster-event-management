@@ -314,6 +314,8 @@ Example `PUT /api/v1/events/{id}/venue` body:
 | Producer | Event Service only, through its outbox ([ADR-004](adrs-event-propagation.md#adr-004---integer-event-version-and-full-state-messages)). One relay sends at a time, however many instances run ([ADR-009](adrs-event-propagation.md#adr-009---one-active-outbox-relay-through-a-postgres-advisory-lock)). |
 | Delivery | At least once, from an idempotent producer (`acks=all`). Ordered per event, since all messages for one event share a key and partition. While Kafka is down, messages wait in the outbox and are sent in order when it returns. |
 | Consumer groups | `booking-service`, `search-service` |
+| Broker | The shared platform broker of the `infra` team on Shrine (single node). `events.lifecycle` is created on first use with the broker defaults: 3 partitions, one replica. |
+| Retention | Kafka's default: messages are deleted after 7 days. The topic is **not** compacted, so it does not hold the current state of every event (decided 2026-11-29). |
 
 ### Message
 
@@ -350,6 +352,7 @@ The one message that can arrive after sales open is a late `EventPublished`. If 
 2. Drop a message whose `version` is less than or equal to the stored one. It is a repeat or a replay.
 3. Otherwise replace your whole copy of the event with `event`. Treat both types as an upsert: every message holds the complete state, so a consumer that missed earlier messages is still correct after the next one.
 4. Do not rely on `type` for state. Use it only for side effects that should happen once, such as notifying fans that an event was announced.
+5. When a consumer starts for the first time, or was stopped for longer than the retention, it loads the current state from the [public endpoints](#public-endpoints) first, then applies messages by rule 2. The topic alone cannot rebuild state.
 
 ### Timing
 
@@ -410,5 +413,4 @@ The current `openapi.yml` (generated from `main`) differs from this contract. Co
 | Should events carry the venue name and time zone? Venue Service has no time zone field, and every venue endpoint requires a token (`GET /venues/{id}` any signed-in role, the map `VENUE_OWNER` or `ORGANIZER`), while Auth Service issues only `VENUE_OWNER` and `ORGANIZER` tokens. So fans, Search Service and Booking Service cannot read venues today. | Venue Service, Search Service, Booking Service | No. Consumers read them from Venue Service by `venue_id`, which needs a public or service-to-service read and a time zone (IANA name, e.g. `America/Mexico_City`) on the venue. |
 | Keep `event_type`, `age_policy` and `terms`? | Product | Not in C1 or the v1 contract; dropped in the target [data model](../architecture/data-model.md) and can be re-introduced later if Product requests them. |
 | Cancellation after sales open | Product | Not designed. No message type exists for it. |
-| Retention of `events.lifecycle` | Platform | Log compaction (`cleanup.policy=compact`), so a new consumer can read the latest state of every public event from the topic. |
 | Does the lock apply to a draft whose `sale_starts_at` has passed? | Product | No. Otherwise such a draft could never get a new window, and a draft with no window yet (`sale_starts_at` null) could never be edited. The lock applies once the event is `Scheduled`; scheduling the draft gets `422` (C4 diagram). C5, ADR-002 and ADR-004 already use this condition. |
