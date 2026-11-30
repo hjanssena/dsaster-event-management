@@ -87,10 +87,6 @@ pub struct PaginationConfig {
 pub struct VenueConfig {
     /// `VENUE_SERVICE_URL`
     pub base_url: String,
-    /// `VENUE_SERVICE_TOKEN`: bearer token sent to Venue Service, if set. Empty means none.
-    pub token: Option<String>,
-    /// `MOCK_VENUE_SERVICE`
-    pub use_mock: bool,
     /// `VENUE_SERVICE_TIMEOUT_MS`: one attempt to Venue Service.
     pub timeout: Duration,
 }
@@ -199,19 +195,6 @@ impl<F: Fn(&str) -> Option<String>> Reader<F> {
             }
             Some(value) => value,
         }
-    }
-
-    /// An optional string; unset or blank means `None`.
-    fn optional_string(&self, name: &str) -> Option<String> {
-        (self.lookup)(name)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    fn flag(&self, name: &str, default: bool) -> bool {
-        (self.lookup)(name)
-            .map(|value| value.to_lowercase() != "false" && value != "0")
-            .unwrap_or(default)
     }
 
     /// A positive integer that fits in `u64`.
@@ -323,8 +306,6 @@ impl AppConfig {
             },
             venue: VenueConfig {
                 base_url: r.string("VENUE_SERVICE_URL", "http://localhost:3001"),
-                token: r.optional_string("VENUE_SERVICE_TOKEN"),
-                use_mock: r.flag("MOCK_VENUE_SERVICE", true),
                 timeout: r.millis("VENUE_SERVICE_TIMEOUT_MS", 2_000),
             },
             retry: RetryConfig {
@@ -473,7 +454,6 @@ mod tests {
         assert_eq!(config.pagination.max_page_size, 100);
         assert_eq!(config.venue.timeout, Duration::from_millis(2_000));
         assert_eq!(config.venue.base_url, "http://localhost:3001");
-        assert!(config.venue.use_mock);
         assert_eq!(config.retry.max_attempts, 3);
         assert_eq!(config.retry.base_delay, Duration::from_millis(100));
         assert_eq!(config.retry.max_delay, Duration::from_millis(2_000));
@@ -571,30 +551,5 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("DATABASE_URL"));
         assert!(message.contains("RETRY_MAX_ATTEMPTS"));
-    }
-
-    #[test]
-    fn venue_service_token_is_optional() {
-        assert_eq!(load(&[DB]).unwrap().venue.token, None);
-        assert_eq!(
-            load(&[DB, ("VENUE_SERVICE_TOKEN", "  ")])
-                .unwrap()
-                .venue
-                .token,
-            None
-        );
-        assert_eq!(
-            load(&[DB, ("VENUE_SERVICE_TOKEN", " abc ")])
-                .unwrap()
-                .venue
-                .token,
-            Some("abc".to_string())
-        );
-    }
-
-    #[test]
-    fn flags_keep_current_parsing() {
-        let config = load(&[DB, ("MOCK_VENUE_SERVICE", "FALSE")]).unwrap();
-        assert!(!config.venue.use_mock);
     }
 }

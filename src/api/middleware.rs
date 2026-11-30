@@ -42,6 +42,12 @@ where
     router.layer(middleware::from_fn_with_state(config, request_guard))
 }
 
+/// Runs `future` with `deadline` as its request deadline, as the request guard
+/// does. For code that is not behind the router, such as tests of outgoing calls.
+pub async fn with_deadline<F: std::future::Future>(deadline: Instant, future: F) -> F::Output {
+    REQUEST_DEADLINE.scope(deadline, future).await
+}
+
 /// The current request's deadline, or `None` outside a request (for example in
 /// a background job). Outgoing calls stop retrying when the time left is
 /// shorter than one attempt (ADR-008).
