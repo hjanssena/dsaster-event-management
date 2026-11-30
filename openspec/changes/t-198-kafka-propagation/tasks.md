@@ -54,7 +54,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 5. Integration checks
 
-- [ ] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Run `openspec validate t-198-kafka-propagation --strict`. Confirm:
+- [x] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Run `openspec validate t-198-kafka-propagation --strict`. Confirm:
   - `openapi.yml` is unchanged
   - only the files in proposal.md (Impact) changed
   - `docker build .` succeeds
