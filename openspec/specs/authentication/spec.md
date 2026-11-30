@@ -66,6 +66,10 @@ Organizer endpoints SHALL require the verified token's `role` to equal `ORGANIZE
 - **WHEN** `GET /api/v1/events/mine` is called with a valid token whose `role` is `organizer`
 - **THEN** the response is `200`
 
+#### Scenario: Venue owner cannot author
+- **WHEN** `POST /api/v1/events`, `PATCH /api/v1/events/{id}`, `PUT /api/v1/events/{id}/sales-window` or `POST /api/v1/events/{id}/schedule` is called with a valid `VENUE_OWNER` token
+- **THEN** the response is `403` and no event is created or changed
+
 ### Requirement: Public endpoints treat bad tokens as anonymous
 Public endpoints SHALL never answer `401` or `403`. A missing, malformed, expired or wrongly signed token, or one with any role, SHALL be treated as an anonymous caller.
 
@@ -120,9 +124,17 @@ The organizer acting on a request SHALL be the verified token's `sub`. Event Ser
 - **WHEN** an organizer with token `sub` `S` calls `GET /api/v1/events/mine?organizer_id=<another organizer>`
 - **THEN** the response lists only events whose `organizer_id` is `S`
 
+#### Scenario: Created event belongs to the token's subject
+- **WHEN** an organizer with token `sub` `S` creates an event
+- **THEN** the event's `organizer_id` is `S`
+
 ### Requirement: Other organizers' events are hidden
 An endpoint that reads an unpublished event, or acts on any event, that the caller does not own SHALL answer `404`, the same as for an event that does not exist, and SHALL leave the event unchanged. This keeps another organizer's event from being revealed.
 
 #### Scenario: Reading another organizer's unpublished event
 - **WHEN** an organizer with a valid token calls `GET /api/v1/events/{id}` on an unpublished event whose `organizer_id` is a different organizer
 - **THEN** the response is `404` with the same body as for an id that does not exist
+
+#### Scenario: Changing another organizer's event
+- **WHEN** an organizer with a valid token calls `PATCH /api/v1/events/{id}`, `PUT /api/v1/events/{id}/sales-window` or `POST /api/v1/events/{id}/schedule` on another organizer's event
+- **THEN** the response is `404` with the same body as for an id that does not exist, and the event is unchanged

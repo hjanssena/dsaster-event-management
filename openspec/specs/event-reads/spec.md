@@ -108,10 +108,3 @@ Both lists SHALL return `items`, `page`, `per_page`, `total_items` and `total_pa
 #### Scenario: Unknown status
 - **WHEN** the organizer calls `GET /api/v1/events/mine?status=Published`
 - **THEN** the response is `400` with the JSON error body
-
-### Requirement: Event authoring endpoints absent
-The legacy `POST /api/v1/events` and `PATCH /api/v1/events/{id}` SHALL NOT be served until the contract's authoring endpoints replace them.
-
-#### Scenario: Legacy create
-- **WHEN** a client sends `POST /api/v1/events`
-- **THEN** the response is `405`
