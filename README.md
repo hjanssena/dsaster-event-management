@@ -22,11 +22,12 @@ The local development defaults in `.env.example` include:
 ```env
 SERVER_ADDR=0.0.0.0:3000
 DATABASE_URL=postgres://usuario:password@localhost:5432/event_store
-MOCK_VENUE_SERVICE=true
 VENUE_SERVICE_URL=http://localhost:3001
 JWT_SECRET=local-dev-only-not-a-real-secret
 ```
 `JWT_SECRET` is required: the service refuses to start without it. In shared environments it must be the secret Auth Service signs tokens with.
+
+Saving an event's venue (`PUT /api/v1/events/{id}/venue`) reads the venue's seat map from Venue Service at `VENUE_SERVICE_URL`, forwarding your token, so it needs a running Venue Service that shares `JWT_SECRET`. There is no mock; without one, that endpoint answers `503` and every other endpoint works.
 
 Organizer endpoints need an Auth Service token; there are no mock tokens. Locally, print one signed with your `JWT_SECRET`:
 ```bash

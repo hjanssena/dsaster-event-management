@@ -43,7 +43,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 4. Docs
 
-- [ ] 4.1 Update AGENTS.md:
+- [x] 4.1 Update AGENTS.md:
   - remove the `MOCK_VENUE_SERVICE` and `VENUE_SERVICE_TOKEN` rows; mark `VENUE_SERVICE_URL`, `VENUE_SERVICE_TIMEOUT_MS`, `RETRY_*` and `CIRCUIT_BREAKER_*` as Implemented
   - code conventions: no mock left, the resiliency helper
   - testing section: the venue stub and fixtures
