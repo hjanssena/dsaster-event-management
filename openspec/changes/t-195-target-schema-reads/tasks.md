@@ -70,7 +70,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 5. Integration checks
 
-- [ ] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-195-target-schema-reads --strict`. Then confirm:
+- [x] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-195-target-schema-reads --strict`. Then confirm:
   - `openapi.yml` matches `cargo run --bin generate_openapi` with no diff
   - `grep -rn "MockEventRepository\|event_schedule\|event_sale\|event_media\|event_seat\|rust_decimal" src tests` finds nothing outside the migrations
   - only the files listed in proposal.md (Impact) changed
