@@ -23,7 +23,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 2. Public reads
 
-- [ ] 2.1 Implement `list_published` and `find_by_id` (design §3), `EventService::list_events` and `get_event` with owner visibility (design §4), and the DTOs and the `GET /` and `GET /:id` handlers (design §5). Add `tests/common/fixtures.rs` (design §6).
+- [x] 2.1 Implement `list_published` and `find_by_id` (design §3), `EventService::list_events` and `get_event` with owner visibility (design §4), and the DTOs and the `GET /` and `GET /:id` handlers (design §5). Add `tests/common/fixtures.rs` (design §6).
   - Update the utoipa annotations and `ApiDoc` schemas, and regenerate `openapi.yml`.
   - Verify with database tests in `tests/event_api_test.rs`, one per scenario of these `event-reads` requirements:
     - "Public list shows upcoming published events"
