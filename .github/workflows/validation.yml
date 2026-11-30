@@ -50,6 +50,17 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # Single-node Kafka for the outbox relay tests (ADR-011)
+      kafka:
+        image: apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+
     steps:
       - name: "checkout code"
         uses: actions/checkout@v4 
@@ -64,4 +75,5 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:password@localhost:5432/event_management_test
           TEST_DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
+          TEST_KAFKA_BROKERS: localhost:9092
         run: cargo test

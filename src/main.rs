@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tracing::{Level, info};
+use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
 
 use eventManagement_api::{
@@ -7,10 +7,10 @@ use eventManagement_api::{
     config::AppConfig,
     db,
     migration::{Migrator, MigratorTrait},
-    repository::SeaOrmEventRepository,
+    repository::{PropagationRepository, SeaOrmEventRepository},
     service::{
         EventService, Hs256TokenVerifier, HttpVenueClient, TokenVerifier, VenueClient,
-        resilience::Resilience,
+        event_publisher::KafkaPublisher, outbox_relay, publish_job, resilience::Resilience,
     },
 };
 
@@ -69,6 +69,25 @@ async fn main() {
         ticket_db: None,
         search_db: None,
     };
+
+    // Background propagation (C6): the publish job (ADR-003)
+    publish_job::spawn(
+        PropagationRepository::new(state.db.clone()),
+        config.publish_job.clone(),
+        config.idempotency.clone(),
+    );
+    // ...and the outbox relay to Kafka (ADR-009). Creating the producer does not
+    // contact Kafka; messages wait in the outbox while it is down.
+    match KafkaPublisher::new(&config.kafka) {
+        Ok(publisher) => {
+            outbox_relay::spawn(
+                PropagationRepository::new(state.db.clone()),
+                Arc::new(publisher),
+                config.outbox.clone(),
+            );
+        }
+        Err(err) => error!("Outbox relay not started: {err}"),
+    }
 
     // 5. Router with the request guard, tracing and CORS (shared with the tests)
     let app = api::build_router(state, &config.http);

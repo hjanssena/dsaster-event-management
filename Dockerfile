@@ -6,8 +6,9 @@ FROM rust:slim-bookworm AS builder
 # Establecemos el directorio de trabajo
 WORKDIR /usr/src/event_api
 
-# Instalamos herramientas de compilación para OpenSSL y dependencias nativas
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+# Instalamos herramientas de compilación para OpenSSL y dependencias nativas.
+# cmake, g++ y make compilan la librdkafka que rdkafka incluye (productor de Kafka).
+RUN apt-get update && apt-get install -y pkg-config libssl-dev cmake g++ make && rm -rf /var/lib/apt/lists/*
 
 # Copiamos los archivos de dependencias y el código fuente
 COPY Cargo.toml Cargo.lock ./

@@ -38,12 +38,12 @@ cargo run --bin dev_token -- --role VENUE_OWNER   # a non-organizer, gets 403
 Send it as `Authorization: Bearer <token>`, or paste it into **Authorize** in Swagger UI.
 See [.env.example](.env.example) and [ADR-006 / ADR-007 / ADR-008](docs/event-propagation/adrs-event-propagation.md) for all environment variables (including upcoming Event Propagation, Kafka, JWT, and resiliency settings).
 
-### 3. Start the Database
-Spin up the PostgreSQL database container.
+### 3. Start the Database and Kafka
+Spin up PostgreSQL and a single-node Kafka (the outbox relay sends `events.lifecycle` there; the service still runs without it and keeps messages in the outbox).
 
 **If using Docker:**
 ```bash
-docker compose up -d event-db
+docker compose up -d event-db kafka
 ```
 
 **If using Podman** (and experiencing `pasta` rootless networking errors), use this direct command:
@@ -63,7 +63,9 @@ If running dockerized:
 ```bash
 docker compose up -d
 ```
-*(The service automatically runs SeaORM migrations and seeds two development partners—`dev_organizer` and `dev_venue_owner`—on startup).*
+*(The service runs its SeaORM migrations on startup, then starts the publish job and the outbox relay in the background.)*
+
+To run the tests, set `TEST_DATABASE_URL` and `TEST_KAFKA_BROKERS=localhost:9092` (see `.env.example`), then `cargo test`.
 
 ### 5. Verify the API
 - **Health Check:** `curl http://localhost:3000/health`

@@ -223,8 +223,32 @@ fn offset(page: u64, per_page: u64) -> u64 {
     page.saturating_sub(1).saturating_mul(per_page)
 }
 
+/// Writes the outbox row of a change: the message envelope with the full event at
+/// its version (ADR-004). Callers run it in the transaction that made the change.
+pub(crate) async fn write_outbox<C: ConnectionTrait>(
+    conn: &C,
+    event: &event::Model,
+    zones: &[event_pricing_tier::Model],
+    kind: &str,
+    occurred_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let dto = EventDto::from_models(event.clone(), zones.to_vec());
+    let payload = serde_json::to_value(EventMessage::new(kind, dto, occurred_at))
+        .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+    outbox::ActiveModel {
+        event_id: Set(event.id),
+        kind: Set(kind.to_string()),
+        version: Set(event.version),
+        payload: Set(payload),
+        ..Default::default()
+    }
+    .insert(conn)
+    .await?;
+    Ok(())
+}
+
 /// The active zones of an event, in the order reads use.
-async fn active_zones<C: ConnectionTrait>(
+pub(crate) async fn active_zones<C: ConnectionTrait>(
     conn: &C,
     event_id: Uuid,
 ) -> Result<Vec<event_pricing_tier::Model>, AppError> {
@@ -597,18 +621,7 @@ impl EventRepository for SeaOrmEventRepository {
             None => (updated, None),
         };
         if let Some((kind, occurred_at)) = message {
-            let dto = EventDto::from_models(event.clone(), zones.clone());
-            let payload = serde_json::to_value(EventMessage::new(kind, dto, occurred_at))
-                .map_err(|err| AppError::InternalServerError(err.to_string()))?;
-            outbox::ActiveModel {
-                event_id: Set(event.id),
-                kind: Set(kind.to_string()),
-                version: Set(event.version),
-                payload: Set(payload),
-                ..Default::default()
-            }
-            .insert(&txn)
-            .await?;
+            write_outbox(&txn, &event, &zones, kind, occurred_at).await?;
         }
 
         // 7. Commit and return the event with its active zones.
