@@ -64,7 +64,7 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `MOCK_VENUE_SERVICE` | `true` | Implemented | `MockVenueClient` instead of calling Venue Service. The only mock left (ADR-011), until Venue Service exposes zones |
 | `VENUE_SERVICE_URL` | `http://localhost:3001` | Implemented | Venue Service base URL |
 | `VENUE_SERVICE_TOKEN` | unset | Implemented | Bearer token sent to Venue Service on `GET /venues/{id}`; unset or blank sends none (never commit a real one) |
-| `JWT_SECRET` | required | Planned (ADR-007) | `HS256` secret for local JWT verification, in every environment including local and tests. Shared with Auth Service in shared environments (never commit a real one) |
+| `JWT_SECRET` | required | Read, not used yet (ADR-007) | `HS256` secret for local JWT verification, in every environment including local and tests. Shared with Auth Service in shared environments (never commit a real one) |
 | `TEST_DATABASE_URL` | required by tests | Planned (ADR-011) | Postgres server the tests create their databases on. Tests only, not read by `src/config.rs` |
 | `EVENT_VISIBILITY_LEAD_DAYS` | `10` | Read, not used yet (ADR-006) | Days before `sale_starts_at` when an event is published (C6) |
 | `EVENT_PUBLISH_JOB_INTERVAL_SECONDS` | `60` | Read, not used yet (ADR-006) | Scheduled publish job interval (ADR-003) |
