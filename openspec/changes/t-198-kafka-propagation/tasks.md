@@ -44,7 +44,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 4. Docs
 
-- [ ] 4.1 Update AGENTS.md:
+- [x] 4.1 Update AGENTS.md:
   - mark the `EVENT_PUBLISH_JOB_*`, `OUTBOX_RELAY_*` and `KAFKA_*` variables Implemented
   - Commands: `docker compose up -d event-db kafka`
   - Testing: `TEST_KAFKA_BROKERS`, `tests/common/kafka.rs`, the job and relay tests

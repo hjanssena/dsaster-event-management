@@ -30,7 +30,8 @@ src/
 │   ├── extract.rs # ApiJson/ApiPath/ApiQuery: every rejection is a JSON 400 (ADR-010)
 │   └── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
 ├── service/       # Business rules and validation (event_rules.rs: field limits, C3/C4 checks). No HTTP types.
-├── repository/    # Data access behind the EventRepository trait (SeaORM only, ADR-011)
+│                  # Background work: publish_job.rs (ADR-003), outbox_relay.rs + event_publisher.rs (Kafka, ADR-009)
+├── repository/    # Data access: EventRepository (SeaORM only, ADR-011), PropagationRepository (job, relay, key purge)
 ├── model/         # SeaORM entities (event, event_pricing_tier, outbox, idempotency_key) and dtos.rs (contract payloads)
 ├── core/error.rs  # AppError → HTTP status + {"error": "..."} body
 ├── migration/     # SeaORM migrations, registered in migration/mod.rs
@@ -44,7 +45,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 
 | Task | Command |
 |---|---|
-| Start the database | `docker compose up -d event-db` |
+| Start the database and Kafka | `docker compose up -d event-db kafka` |
 | Run the service | `cargo run` (needs `.env`, copy from `.env.example`) |
 | Format | `cargo fmt --all` |
 | Lint (CI) | `cargo fmt --all -- --check && cargo lint` (or `npm run lint`) |
@@ -52,11 +53,11 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 | Regenerate the API contract | `cargo run --bin generate_openapi` |
 | Print a local organizer token | `cargo run --bin dev_token` (`--sub <uuid>`, `--role <role>`) |
 
-`cargo lint` is an alias in `.cargo/config.toml` for `clippy --locked --all-targets -- -D warnings`: any warning fails. Tests need PostgreSQL (`docker compose up -d event-db`) and, for the outbox relay, Kafka (ADR-011).
+`cargo lint` is an alias in `.cargo/config.toml` for `clippy --locked --all-targets -- -D warnings`: any warning fails. Tests need PostgreSQL and, for the outbox relay, Kafka (`docker compose up -d event-db kafka`; ADR-011).
 
 A task is done only when the format check, `cargo lint` and `cargo test` all pass. CI (`.github/workflows/validation.yml`) runs the same commands on every PR to `main` and `testing`.
 
-Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable. "Read, not used yet" means the value is parsed and validated, but the feature that uses it is not built yet:
+Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
 
 | Variable | Default | Status | Purpose |
 |---|---|---|---|
@@ -64,16 +65,17 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `SERVER_ADDR` | `0.0.0.0:3000` | Implemented | Bind address |
 | `VENUE_SERVICE_URL` | `http://localhost:3001` | Implemented (C2) | Venue Service base URL. Calls forward the organizer's own token; there is no mock |
 | `JWT_SECRET` | required | Implemented (ADR-007) | `HS256` secret for local JWT verification, in every environment including local and tests. Shared with Auth Service in shared environments (never commit a real one) |
-| `TEST_DATABASE_URL` | required by tests | Planned (ADR-011) | Postgres server the tests create their databases on. Tests only, not read by `src/config.rs` |
+| `TEST_DATABASE_URL` | required by tests | Implemented (ADR-011) | Postgres server the tests create their databases on. Tests only, not read by `src/config.rs` |
+| `TEST_KAFKA_BROKERS` | required by the relay tests | Implemented (ADR-011) | Kafka broker the relay tests send to, one topic per test. Tests only, not read by `src/config.rs` |
 | `EVENT_VISIBILITY_LEAD_DAYS` | `10` | Implemented (ADR-006) | Days before `sale_starts_at` when an event is published (C6) |
-| `EVENT_PUBLISH_JOB_INTERVAL_SECONDS` | `60` | Read, not used yet (ADR-006) | Scheduled publish job interval (ADR-003) |
-| `EVENT_PUBLISH_JOB_BATCH_SIZE` | `100` | Read, not used yet (ADR-006) | Events the publish job publishes per run (ADR-003) |
-| `OUTBOX_RELAY_INTERVAL_MS` | `1000` | Read, not used yet (ADR-006) | Outbox relay polling interval (ADR-004) |
-| `OUTBOX_RELAY_BATCH_SIZE` | `100` | Read, not used yet (ADR-006) | Outbox rows processed per relay read (ADR-004) |
+| `EVENT_PUBLISH_JOB_INTERVAL_SECONDS` | `60` | Implemented (ADR-006) | Scheduled publish job interval (ADR-003) |
+| `EVENT_PUBLISH_JOB_BATCH_SIZE` | `100` | Implemented (ADR-006) | Events the publish job publishes per run (ADR-003) |
+| `OUTBOX_RELAY_INTERVAL_MS` | `1000` | Implemented (ADR-006) | Outbox relay polling interval (ADR-004) |
+| `OUTBOX_RELAY_BATCH_SIZE` | `100` | Implemented (ADR-006) | Outbox rows processed per relay read (ADR-004) |
 | `EVENTS_PAGE_SIZE_DEFAULT` | `10` | Implemented | Default `per_page` when omitted |
 | `EVENTS_PAGE_SIZE_MAX` | `100` | Implemented | Maximum `per_page` accepted (larger values are clamped) |
-| `KAFKA_BROKERS` | `localhost:9092` | Read, not used yet (ADR-006) | Kafka bootstrap servers |
-| `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Read, not used yet (ADR-006) | Topic for `EventPublished` and `EventUpdated` (C6) |
+| `KAFKA_BROKERS` | `localhost:9092` | Implemented (ADR-006) | Kafka bootstrap servers |
+| `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Implemented (ADR-006) | Topic for `EventPublished` and `EventUpdated` (C6) |
 | `HTTP_REQUEST_TIMEOUT_MS` | `10000` | Implemented | Total time for one incoming HTTP request |
 | `HTTP_RETRY_AFTER_SECONDS` | `2` | Implemented | `Retry-After` on a `503` when no better value is known |
 | `VENUE_SERVICE_TIMEOUT_MS` | `2000` | Implemented (ADR-008) | Per-attempt timeout calling Venue Service |
@@ -82,8 +84,8 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `RETRY_MAX_DELAY_MS` | `2000` | Implemented (ADR-008) | Longest wait between retry attempts |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Implemented (ADR-008) | Consecutive failures (after retries) that open a breaker |
 | `CIRCUIT_BREAKER_OPEN_SECONDS` | `30` | Implemented (ADR-008) | Time a breaker stays open before a trial call |
-| `KAFKA_MESSAGE_TIMEOUT_MS` | `30000` | Read, not used yet (ADR-008) | Time the Kafka producer tries to deliver one message |
-| `OUTBOX_RELAY_MAX_BACKOFF_MS` | `30000` | Read, not used yet (ADR-008) | Longest wait of the outbox relay after failures |
+| `KAFKA_MESSAGE_TIMEOUT_MS` | `30000` | Implemented (ADR-008) | Time the Kafka producer tries to deliver one message |
+| `OUTBOX_RELAY_MAX_BACKOFF_MS` | `30000` | Implemented (ADR-008) | Longest wait of the outbox relay after failures |
 | `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Implemented | Wait for a pooled database connection |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Implemented | Longest single SQL statement |
 | `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
@@ -121,6 +123,7 @@ Swagger UI is served at `/swagger-ui` and the JSON at `/api-docs/openapi.json`.
 - Time comes from real clocks: set times relative to now, and write a past `sale_starts_at` straight into the database to test a locked event.
 - API tests go in `tests/event_api_test.rs`. Build the real router on the test database with `common::app(&db.conn)` (or `common::app_with` for other page sizes), then send requests with `tower::ServiceExt::oneshot`.
 - Store test data with `tests/common/fixtures.rs`: `draft`, `scheduled`, `published(organizer, days_ahead)` and `started` build valid events, `insert` writes one, and `zone` writes a zone price (optionally soft-deleted). Change fields on the returned model for other states.
+- Kafka is real: start it with `docker compose up -d kafka` and set `TEST_KAFKA_BROKERS=localhost:9092`. `tests/common/kafka.rs` gives each test its own topic (`topic()`), a publisher on it (`publisher`, or `unreachable_publisher` for an outage), and reads back what was sent (`read`, `read_extra`). Relay tests go in `tests/outbox_relay_test.rs`; publish job and key purge tests in `tests/publish_job_test.rs`.
 - Venue Service is a stub HTTP server: `common::venue_stub::VenueStub::start()` serves the recorded responses in `tests/fixtures/venue/` (`add_fixture_venue`, `add_venue`, `add_map`), answers scripted failures (`script`), and logs requests (`received`). Build the router with `common::app_with_venue(&db.conn, &stub.url)`. Client and resilience tests go in `tests/venue_client_test.rs`; venue saves in `tests/venue_pricing_test.rs`.
 - Authoring tests go in `tests/authoring_test.rs` (create, edit, sales window, scheduling, the lock), `tests/idempotency_test.rs` (`Idempotency-Key`) and `tests/publication_test.rs` (publication and outbox rows, read with SeaORM). Build requests with `common::json_request`/`common::create_request` and send them with `common::send`. To set up an event with a venue and zones directly, use `fixtures::insert` and `fixtures::zone`.
 - Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database. Schema guarantees (checks, unique indexes, the migration round trip) go in `tests/storage_test.rs`.
