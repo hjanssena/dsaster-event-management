@@ -26,7 +26,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 3. Organizer authentication end to end
 
-- [ ] 3.1 Switch the service to the verifier (design §3, §4):
+- [x] 3.1 Switch the service to the verifier (design §3, §4):
   - Replace `AuthenticatedPartner` with `Authenticated(Identity)` and add `MaybeAuthenticated(Option<Identity>)`.
   - `AppState` gets `token_verifier`. `EventService::create_event`/`update_event` take `&Identity`, and a non-owner gets the same `404` as a missing event.
   - Delete `AuthService`, `MockTokenVerifier`, `PartnerRepository` (both implementations), `DEV_*` constants, `model/partner.rs` and the `Partner` relation on `event`.

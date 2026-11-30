@@ -121,38 +121,6 @@ pub fn sign_token(secret: &JwtSecret, sub: Uuid, role: &str, expires_at: DateTim
     .expect("HS256 signing with a byte secret cannot fail")
 }
 
-/// Prefijo de los tokens simulados: `mock:<uuid-del-partner>`
-pub const MOCK_TOKEN_PREFIX: &str = "mock:";
-
-/// Verificador simulado mientras el servicio de autenticación define el JWT (algoritmo, claims, llaves).
-/// Acepta tokens con formato `mock:<uuid>` sin firma ni expiración.
-#[derive(Clone, Default)]
-pub struct MockTokenVerifier;
-
-impl MockTokenVerifier {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Construye un token simulado para un partner (útil en pruebas y desarrollo local)
-    pub fn token_for(partner_id: Uuid) -> String {
-        format!("{}{}", MOCK_TOKEN_PREFIX, partner_id)
-    }
-}
-
-impl TokenVerifier for MockTokenVerifier {
-    fn verify(&self, token: &str) -> Result<Identity, AppError> {
-        token
-            .strip_prefix(MOCK_TOKEN_PREFIX)
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .map(|id| Identity {
-                id,
-                role: String::new(),
-            })
-            .ok_or_else(|| AppError::Unauthorized("Invalid token".to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

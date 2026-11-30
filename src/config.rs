@@ -13,8 +13,6 @@ use std::time::Duration;
 pub struct AppConfig {
     pub database_url: String,
     pub server_addr: String,
-    /// Mock tokens and dev partners. Removed with the HS256 verifier (ADR-007).
-    pub mock_auth: bool,
     pub auth: AuthConfig,
     pub http: HttpConfig,
     pub db: DbConfig,
@@ -308,7 +306,6 @@ impl AppConfig {
         let config = AppConfig {
             database_url: r.required_string("DATABASE_URL"),
             server_addr: r.string("SERVER_ADDR", "0.0.0.0:3000"),
-            mock_auth: r.flag("MOCK_AUTH", true),
             auth: AuthConfig {
                 jwt_secret: JwtSecret(r.required_string("JWT_SECRET")),
             },
@@ -477,7 +474,6 @@ mod tests {
         assert_eq!(config.venue.timeout, Duration::from_millis(2_000));
         assert_eq!(config.venue.base_url, "http://localhost:3001");
         assert!(config.venue.use_mock);
-        assert!(config.mock_auth);
         assert_eq!(config.retry.max_attempts, 3);
         assert_eq!(config.retry.base_delay, Duration::from_millis(100));
         assert_eq!(config.retry.max_delay, Duration::from_millis(2_000));
@@ -598,8 +594,7 @@ mod tests {
 
     #[test]
     fn flags_keep_current_parsing() {
-        let config = load(&[DB, ("MOCK_VENUE_SERVICE", "FALSE"), ("MOCK_AUTH", "0")]).unwrap();
+        let config = load(&[DB, ("MOCK_VENUE_SERVICE", "FALSE")]).unwrap();
         assert!(!config.venue.use_mock);
-        assert!(!config.mock_auth);
     }
 }
