@@ -7,9 +7,9 @@ use eventManagement_api::{
     config::AppConfig,
     db,
     migration::{Migrator, MigratorTrait},
-    repository::SeaOrmEventRepository,
+    repository::{PropagationRepository, SeaOrmEventRepository},
     service::{
-        EventService, Hs256TokenVerifier, HttpVenueClient, TokenVerifier, VenueClient,
+        EventService, Hs256TokenVerifier, HttpVenueClient, TokenVerifier, VenueClient, publish_job,
         resilience::Resilience,
     },
 };
@@ -69,6 +69,13 @@ async fn main() {
         ticket_db: None,
         search_db: None,
     };
+
+    // Background propagation (C6): the publish job (ADR-003)
+    publish_job::spawn(
+        PropagationRepository::new(state.db.clone()),
+        config.publish_job.clone(),
+        config.idempotency.clone(),
+    );
 
     // 5. Router with the request guard, tracing and CORS (shared with the tests)
     let app = api::build_router(state, &config.http);
