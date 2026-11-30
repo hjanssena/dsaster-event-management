@@ -1,21 +1,27 @@
-use chrono::{Duration, Utc};
-use rust_decimal::Decimal;
+mod common;
+
 use std::collections::HashSet;
 use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use sea_orm::DatabaseConnection;
 use uuid::Uuid;
 
 use eventManagement_api::{
     config::PaginationConfig,
     core::error::AppError,
     model::dtos::{
-        CreateEventRequestDto, EventMediaDto, EventPaginationQueryDto, EventPricingTierDto,
-        EventResponseDto, EventSaleDto, EventScheduleDto, RequestTime, UpdateEventRequestDto,
+        CreateEventRequestDto, PublicEventsQueryDto, RequestTime, UpdateEventRequestDto,
     },
-    repository::MockEventRepository,
-    service::{EventService, Identity, MockVenueClient, request_time::parse_request_time},
+    repository::SeaOrmEventRepository,
+    service::{
+        EventService, Identity, MockVenueClient, VenueClient, request_time::parse_request_time,
+    },
 };
 
-/// Page sizes passed explicitly, never relying on defaults (ADR-006).
+use common::db::TestDb;
+use common::fixtures::{EventSeed, count_events};
+
 fn pagination(default_page_size: u64, max_page_size: u64) -> PaginationConfig {
     PaginationConfig {
         default_page_size,
@@ -23,866 +29,487 @@ fn pagination(default_page_size: u64, max_page_size: u64) -> PaginationConfig {
     }
 }
 
-/// A caller as the verifier would build it from a token with this role.
-fn create_partner(role: &str) -> Identity {
+fn identity(role: &str) -> Identity {
     Identity {
         id: Uuid::new_v4(),
         role: role.to_string(),
     }
 }
 
-fn create_sample_event(id: Uuid, name: &str, status: &str, venue_id: Uuid) -> EventResponseDto {
-    EventResponseDto {
-        id,
-        organizer_id: Uuid::new_v4(),
-        venue_id,
-        name: name.to_string(),
-        description: Some("Concierto épico en vivo".to_string()),
-        event_type: "Concert".to_string(),
-        age_policy: "18+".to_string(),
-        status: status.to_string(),
-        terms: Some("No reembolsos".to_string()),
-        artist: Some("D-Saster Band".to_string()),
-        schedules: vec![EventScheduleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now(),
-            ends_at: Some(Utc::now()),
-        }],
-        pricing_tiers: vec![
-            EventPricingTierDto {
-                id: Uuid::new_v4(),
-                name: "General".to_string(),
-                description: Some("Acceso general".to_string()),
-                price: Decimal::new(5000, 2), // 50.00
-                currency: "USD".to_string(),
-            },
-            EventPricingTierDto {
-                id: Uuid::new_v4(),
-                name: "VIP".to_string(),
-                description: Some("Zona VIP".to_string()),
-                price: Decimal::new(15000, 2), // 150.00
-                currency: "USD".to_string(),
-            },
-        ],
-        sales: vec![EventSaleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now(),
-            ends_at: Some(Utc::now()),
-        }],
-        media: vec![EventMediaDto {
-            id: Uuid::new_v4(),
-            media_type: "banner".to_string(),
-            url: "https://cdn.dsaster.com/banner.png".to_string(),
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    }
+fn service_with(
+    db: &DatabaseConnection,
+    venue_client: Arc<dyn VenueClient>,
+    page_sizes: PaginationConfig,
+) -> EventService {
+    EventService::new(
+        Arc::new(SeaOrmEventRepository::new(db.clone())),
+        venue_client,
+        page_sizes,
+    )
 }
 
-// ==================== Tests de Lectura (GET /events) ====================
+fn default_service(db: &DatabaseConnection) -> EventService {
+    service_with(
+        db,
+        Arc::new(MockVenueClient::new_permissive()),
+        pagination(10, 100),
+    )
+}
+
+// ==================== Read Operations ====================
 
 #[tokio::test]
-async fn test_get_event_by_id_success() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let event_id = Uuid::new_v4();
+async fn test_get_event_by_id_returns_published_event_to_anyone_and_excludes_soft_deleted_zones() {
+    let db = TestDb::new().await;
+    let organizer_id = Uuid::new_v4();
     let venue_id = Uuid::new_v4();
-    let sample = create_sample_event(event_id, "Festival Metal", "Scheduled", venue_id);
+    let starts_at = Utc::now() + Duration::days(30);
 
-    mock_repo.insert(sample.clone()).await;
+    let event_id = EventSeed::published(organizer_id, venue_id, "Festival Metal", starts_at)
+        .with_artist(Some("D-Saster Band"))
+        .with_tour(Some("World Tour"))
+        .with_support_acts(&["Opener A", "Opener B"])
+        .with_poster_url(Some("https://cdn.dsaster.com/poster.png"))
+        .clear_zones()
+        .with_zone("z-pit", "Pit", Some(65_000))
+        .with_zone("z-upper", "Upper Tier", Some(30_000))
+        .with_deleted_zone("z-old", "Legacy Floor", Some(10_000))
+        .insert(&db.conn)
+        .await;
 
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-    let result = service.get_event_by_id(event_id).await.unwrap();
+    let service = default_service(&db.conn);
+    let result = service.get_event_by_id(event_id, None).await.unwrap();
 
     assert_eq!(result.id, event_id);
     assert_eq!(result.name, "Festival Metal");
     assert_eq!(result.status, "Scheduled");
-    assert_eq!(result.pricing_tiers.len(), 2);
-    assert_eq!(result.schedules.len(), 1);
-    assert_eq!(result.media.len(), 1);
+    assert_eq!(result.currency, "USD");
+    assert_eq!(result.venue_id, Some(venue_id));
+    assert_eq!(result.venue_map_version, Some(1));
+    assert_eq!(result.support_acts, vec!["Opener A", "Opener B"]);
+    assert_eq!(result.zones.len(), 2);
+    assert_eq!(result.zones[0].venue_zone_id, "z-pit");
+    assert_eq!(result.zones[0].price, Some(65_000));
+    assert_eq!(result.zones[1].venue_zone_id, "z-upper");
+    assert_eq!(result.zones[1].price, Some(30_000));
+}
+
+#[tokio::test]
+async fn test_get_event_by_id_visibility_for_unpublished_events() {
+    let db = TestDb::new().await;
+    let owner = identity("ORGANIZER");
+    let other_organizer = identity("ORGANIZER");
+    let venue_owner_same_sub = Identity {
+        id: owner.id,
+        role: "VENUE_OWNER".to_string(),
+    };
+
+    let draft_id = EventSeed::draft(owner.id, "Secret Draft")
+        .insert(&db.conn)
+        .await;
+    let scheduled_id = EventSeed::scheduled_unpublished(
+        owner.id,
+        Uuid::new_v4(),
+        "Unpublished Show",
+        Utc::now() + Duration::days(30),
+    )
+    .insert(&db.conn)
+    .await;
+
+    let service = default_service(&db.conn);
+
+    for event_id in [draft_id, scheduled_id] {
+        let visible = service
+            .get_event_by_id(event_id, Some(&owner))
+            .await
+            .unwrap();
+        assert_eq!(visible.id, event_id);
+
+        assert!(matches!(
+            service.get_event_by_id(event_id, None).await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service
+                .get_event_by_id(event_id, Some(&other_organizer))
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service
+                .get_event_by_id(event_id, Some(&venue_owner_same_sub))
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+    }
 }
 
 #[tokio::test]
 async fn test_get_event_by_id_not_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
+    let db = TestDb::new().await;
+    let service = default_service(&db.conn);
     let non_existent_id = Uuid::new_v4();
 
-    let err = service.get_event_by_id(non_existent_id).await.unwrap_err();
-
-    match err {
-        AppError::NotFound(msg) => {
-            assert!(msg.contains(&non_existent_id.to_string()));
-        }
-        _ => panic!("Se esperaba AppError::NotFound, se obtuvo: {:?}", err),
-    }
-}
-
-#[tokio::test]
-async fn test_get_events_pagination_defaults() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let venue_id = Uuid::new_v4();
-
-    for i in 1..=15 {
-        let ev = create_sample_event(
-            Uuid::new_v4(),
-            &format!("Show #{}", i),
-            "Scheduled",
-            venue_id,
-        );
-        mock_repo.insert(ev).await;
-    }
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let query = EventPaginationQueryDto {
-        page: None,
-        per_page: None,
-        status: None,
-        venue_id: None,
-        organizer_id: None,
-        id: None,
-    };
-
-    let result = service.get_events(query).await.unwrap();
-
-    assert_eq!(result.page, 1);
-    assert_eq!(result.per_page, 10);
-    assert_eq!(result.total_items, 15);
-    assert_eq!(result.total_pages, 2);
-    assert_eq!(result.items.len(), 10);
-    assert_eq!(result.items[0].min_price, Some(Decimal::new(5000, 2)));
-}
-
-#[tokio::test]
-async fn test_get_events_clamp_max_per_page() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let query = EventPaginationQueryDto {
-        page: Some(1),
-        per_page: Some(500),
-        status: None,
-        venue_id: None,
-        organizer_id: None,
-        id: None,
-    };
-
-    let result = service.get_events(query).await.unwrap();
-    assert_eq!(result.per_page, 100);
-}
-
-#[tokio::test]
-async fn test_get_events_filter_by_id_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let target_id = Uuid::new_v4();
-    let other_id = Uuid::new_v4();
-    let venue_id = Uuid::new_v4();
-
-    mock_repo
-        .insert(create_sample_event(
-            target_id,
-            "Target Show",
-            "Scheduled",
-            venue_id,
-        ))
-        .await;
-    mock_repo
-        .insert(create_sample_event(
-            other_id,
-            "Other Show",
-            "Draft",
-            venue_id,
-        ))
-        .await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let query = EventPaginationQueryDto {
-        page: None,
-        per_page: None,
-        status: None,
-        venue_id: None,
-        organizer_id: None,
-        id: Some(target_id),
-    };
-
-    let result = service.get_events(query).await.unwrap();
-
-    assert_eq!(result.total_items, 1);
-    assert_eq!(result.items.len(), 1);
-    assert_eq!(result.items[0].id, target_id);
-    assert_eq!(result.items[0].name, "Target Show");
-}
-
-#[tokio::test]
-async fn test_get_events_filter_by_id_not_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let existing_id = Uuid::new_v4();
-    let non_existing_id = Uuid::new_v4();
-
-    mock_repo
-        .insert(create_sample_event(
-            existing_id,
-            "Show",
-            "Scheduled",
-            Uuid::new_v4(),
-        ))
-        .await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let query = EventPaginationQueryDto {
-        page: None,
-        per_page: None,
-        status: None,
-        venue_id: None,
-        organizer_id: None,
-        id: Some(non_existing_id),
-    };
-
-    let result = service.get_events(query).await.unwrap();
-
-    assert_eq!(result.total_items, 0);
-    assert!(result.items.is_empty());
-}
-
-#[tokio::test]
-async fn test_get_events_filter_by_status() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let venue_id = Uuid::new_v4();
-
-    mock_repo
-        .insert(create_sample_event(
-            Uuid::new_v4(),
-            "Show 1",
-            "Draft",
-            venue_id,
-        ))
-        .await;
-    mock_repo
-        .insert(create_sample_event(
-            Uuid::new_v4(),
-            "Show 2",
-            "Scheduled",
-            venue_id,
-        ))
-        .await;
-    mock_repo
-        .insert(create_sample_event(
-            Uuid::new_v4(),
-            "Show 3",
-            "Scheduled",
-            venue_id,
-        ))
-        .await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let query = EventPaginationQueryDto {
-        page: None,
-        per_page: None,
-        status: Some("Scheduled".to_string()),
-        venue_id: None,
-        organizer_id: None,
-        id: None,
-    };
-
-    let result = service.get_events(query).await.unwrap();
-
-    assert_eq!(result.total_items, 2);
-    assert_eq!(result.items.len(), 2);
-    for item in result.items {
-        assert_eq!(item.status, "Scheduled");
-    }
-}
-
-// ==================== Tests de Registro (POST /events) ====================
-
-#[tokio::test]
-async fn test_create_event_success_minimal_fields() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo.clone(), venue_client, pagination(10, 100));
-
-    let venue_id = Uuid::new_v4();
-    let future_date = Utc::now() + Duration::days(30);
-
-    let organizer = create_partner("ORGANIZER");
-    let request = CreateEventRequestDto {
-        name: "Arctic Monkeys Live".to_string(),
-        artist: "Arctic Monkeys".to_string(),
-        date: (future_date).into(),
-        venue_id,
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
-    let confirmation = service.create_event(request, &organizer).await.unwrap();
-
-    assert!(!confirmation.id.is_nil());
-    assert_eq!(confirmation.name, "Arctic Monkeys Live");
-    assert_eq!(confirmation.artist, "Arctic Monkeys");
-    assert_eq!(confirmation.venue_id, venue_id);
-    assert_eq!(confirmation.date, future_date);
-    assert_eq!(confirmation.status, "Scheduled");
-    assert_eq!(confirmation.message, "Event created successfully");
-
-    // Verificar que el evento es inmediatamente consultable por ID
-    let queried = service.get_event_by_id(confirmation.id).await.unwrap();
-    assert_eq!(queried.name, "Arctic Monkeys Live");
-    assert_eq!(queried.schedules[0].starts_at, future_date);
-    assert_eq!(queried.age_policy, "All ages"); // Default aplicado
-    assert_eq!(queried.event_type, "Concert"); // Default aplicado
-    assert_eq!(queried.organizer_id, organizer.id); // Atribuido al organizador autenticado
-}
-
-#[tokio::test]
-async fn test_create_event_empty_name() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let organizer = create_partner("ORGANIZER");
-    let request = CreateEventRequestDto {
-        name: "   ".to_string(), // Inválido: solo espacios
-        artist: "Coldplay".to_string(),
-        date: (Utc::now() + Duration::days(10)).into(),
-        venue_id: Uuid::new_v4(),
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
-    let err = service.create_event(request, &organizer).await.unwrap_err();
-    match err {
-        AppError::BadRequest(msg) => assert!(msg.contains("name cannot be empty")),
-        _ => panic!("Se esperaba BadRequest, se obtuvo: {:?}", err),
-    }
-}
-
-#[tokio::test]
-async fn test_create_event_empty_artist() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let organizer = create_partner("ORGANIZER");
-    let request = CreateEventRequestDto {
-        name: "Lollapalooza 2026".to_string(),
-        artist: "".to_string(), // Inválido: vacío
-        date: (Utc::now() + Duration::days(10)).into(),
-        venue_id: Uuid::new_v4(),
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
-    let err = service.create_event(request, &organizer).await.unwrap_err();
-    match err {
-        AppError::BadRequest(msg) => assert!(msg.contains("Artist name cannot be empty")),
-        _ => panic!("Se esperaba BadRequest, se obtuvo: {:?}", err),
-    }
-}
-
-#[tokio::test]
-async fn test_create_event_past_date() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let organizer = create_partner("ORGANIZER");
-    let request = CreateEventRequestDto {
-        name: "Concierto Antiguo".to_string(),
-        artist: "The Beatles".to_string(),
-        date: (Utc::now() - Duration::days(1)).into(), // Inválido: fecha pasada
-        venue_id: Uuid::new_v4(),
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
-    let err = service.create_event(request, &organizer).await.unwrap_err();
-    match err {
-        AppError::BadRequest(msg) => assert!(msg.contains("valid future calendar date")),
-        _ => panic!("Se esperaba BadRequest, se obtuvo: {:?}", err),
-    }
-}
-
-#[tokio::test]
-async fn test_create_event_venue_not_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    // Mock Venue Client estricto: solo conoce un conjunto específico de recintos
-    let valid_venue_id = Uuid::new_v4();
-    let mut allowed = HashSet::new();
-    allowed.insert(valid_venue_id);
-
-    let venue_client = Arc::new(MockVenueClient::new_with_venues(allowed));
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let unknown_venue = Uuid::new_v4();
-    let organizer = create_partner("ORGANIZER");
-    let request = CreateEventRequestDto {
-        name: "Show en Recinto Desconocido".to_string(),
-        artist: "Radiohead".to_string(),
-        date: (Utc::now() + Duration::days(15)).into(),
-        venue_id: unknown_venue, // No existe en Venue Service
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
-    let err = service.create_event(request, &organizer).await.unwrap_err();
-    match err {
-        AppError::UnprocessableEntity(msg) => {
-            assert!(msg.contains("Venue does not exist or is invalid"))
-        }
-        _ => panic!("Se esperaba UnprocessableEntity, se obtuvo: {:?}", err),
-    }
-}
-
-#[tokio::test]
-async fn test_create_event_venue_owner_forbidden() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let service = EventService::new(mock_repo.clone(), venue_client, pagination(10, 100));
-
-    let venue_owner = create_partner("VENUE_OWNER");
-    let request = CreateEventRequestDto {
-        name: "Evento de Venue Owner".to_string(),
-        artist: "Artista".to_string(),
-        date: (Utc::now() + Duration::days(10)).into(),
-        venue_id: Uuid::new_v4(),
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
     let err = service
-        .create_event(request, &venue_owner)
+        .get_event_by_id(non_existent_id, None)
         .await
         .unwrap_err();
     match err {
-        AppError::Forbidden(msg) => assert!(msg.contains("Only organizers")),
-        _ => panic!("Se esperaba Forbidden, se obtuvo: {:?}", err),
-    }
-
-    // No se persistió ningún evento
-    let page = service
-        .get_events(EventPaginationQueryDto {
-            page: None,
-            per_page: None,
-            status: None,
-            venue_id: None,
-            organizer_id: None,
-            id: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(page.total_items, 0);
-}
-
-fn create_owned_event_with_schedules(
-    id: Uuid,
-    organizer_id: Uuid,
-    venue_id: Uuid,
-    schedule_count: usize,
-) -> EventResponseDto {
-    let base_time = Utc::now() - Duration::days(1);
-    let schedules = (0..schedule_count)
-        .map(|idx| EventScheduleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now() + Duration::days(10 + idx as i64),
-            ends_at: None,
-        })
-        .collect();
-
-    EventResponseDto {
-        id,
-        organizer_id,
-        venue_id,
-        name: "Original Event".to_string(),
-        description: Some("Initial description".to_string()),
-        event_type: "Concert".to_string(),
-        age_policy: "All ages".to_string(),
-        status: "Scheduled".to_string(),
-        terms: None,
-        artist: Some("Original Artist".to_string()),
-        schedules,
-        pricing_tiers: vec![],
-        sales: vec![],
-        media: vec![],
-        created_at: base_time,
-        updated_at: base_time,
+        AppError::NotFound(msg) => assert!(msg.contains(&non_existent_id.to_string())),
+        other => panic!("expected AppError::NotFound, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn test_update_event_full_success_preserves_server_fields() {
-    let mock_repo = Arc::new(MockEventRepository::new());
+async fn test_get_events_returns_only_upcoming_published_soonest_first_with_active_min_price() {
+    let db = TestDb::new().await;
+    let organizer_id = Uuid::new_v4();
+    let venue_id = Uuid::new_v4();
+
+    EventSeed::draft(organizer_id, "Draft")
+        .insert(&db.conn)
+        .await;
+    EventSeed::scheduled_unpublished(
+        organizer_id,
+        venue_id,
+        "Unpublished Scheduled",
+        Utc::now() + Duration::days(5),
+    )
+    .insert(&db.conn)
+    .await;
+    EventSeed::published(
+        organizer_id,
+        venue_id,
+        "Past Published",
+        Utc::now() - Duration::hours(1),
+    )
+    .insert(&db.conn)
+    .await;
+
+    let later_id = EventSeed::published(
+        organizer_id,
+        venue_id,
+        "Later Show",
+        Utc::now() + Duration::days(20),
+    )
+    .clear_zones()
+    .with_zone("z-vip", "VIP", Some(90_000))
+    .insert(&db.conn)
+    .await;
+
+    let sooner_id = EventSeed::published(
+        organizer_id,
+        venue_id,
+        "Sooner Show",
+        Utc::now() + Duration::days(10),
+    )
+    .clear_zones()
+    .with_zone("z-pit", "Pit", Some(65_000))
+    .with_zone("z-upper", "Upper", Some(30_000))
+    .with_deleted_zone("z-old", "Cheaper Deleted", Some(5_000))
+    .insert(&db.conn)
+    .await;
+
+    let service = default_service(&db.conn);
+    let result = service
+        .get_events(PublicEventsQueryDto::default())
+        .await
+        .unwrap();
+
+    assert_eq!(result.total_items, 2);
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.items[0].id, sooner_id);
+    assert_eq!(result.items[0].min_price, Some(30_000));
+    assert_eq!(result.items[0].currency, "USD");
+    assert_eq!(result.items[1].id, later_id);
+    assert_eq!(result.items[1].min_price, Some(90_000));
+}
+
+#[tokio::test]
+async fn test_get_events_pagination_and_filters() {
+    let db = TestDb::new().await;
+    let org_a = Uuid::new_v4();
+    let org_b = Uuid::new_v4();
+    let venue_a = Uuid::new_v4();
+    let venue_b = Uuid::new_v4();
+
+    for i in 1..=12 {
+        EventSeed::published(
+            org_a,
+            venue_a,
+            &format!("OrgA VenueA #{i}"),
+            Utc::now() + Duration::days(i),
+        )
+        .insert(&db.conn)
+        .await;
+    }
+    EventSeed::published(
+        org_b,
+        venue_b,
+        "OrgB VenueB",
+        Utc::now() + Duration::days(15),
+    )
+    .insert(&db.conn)
+    .await;
+
+    let service = service_with(
+        &db.conn,
+        Arc::new(MockVenueClient::new_permissive()),
+        pagination(5, 8),
+    );
+
+    let default_page = service
+        .get_events(PublicEventsQueryDto::default())
+        .await
+        .unwrap();
+    assert_eq!(default_page.page, 1);
+    assert_eq!(default_page.per_page, 5);
+    assert_eq!(default_page.total_items, 13);
+    assert_eq!(default_page.total_pages, 3);
+    assert_eq!(default_page.items.len(), 5);
+
+    let clamped = service
+        .get_events(PublicEventsQueryDto {
+            page: Some(0),
+            per_page: Some(500),
+            venue_id: None,
+            organizer_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(clamped.page, 1);
+    assert_eq!(clamped.per_page, 8);
+    assert_eq!(clamped.items.len(), 8);
+
+    let by_venue = service
+        .get_events(PublicEventsQueryDto {
+            venue_id: Some(venue_b),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_venue.total_items, 1);
+    assert_eq!(by_venue.items[0].venue_id, venue_b);
+
+    let by_organizer = service
+        .get_events(PublicEventsQueryDto {
+            organizer_id: Some(org_b),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_organizer.total_items, 1);
+    assert_eq!(by_organizer.items[0].name, "OrgB VenueB");
+}
+
+// ==================== Transitional POST & PATCH ====================
+
+#[tokio::test]
+async fn test_create_event_success_and_owner_can_read_draft() {
+    let db = TestDb::new().await;
+    let service = default_service(&db.conn);
+    let venue_id = Uuid::new_v4();
+    let future_date = Utc::now() + Duration::days(30);
+    let organizer = identity("ORGANIZER");
+
+    let confirmation = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "Arctic Monkeys Live".to_string(),
+                artist: "Arctic Monkeys".to_string(),
+                date: future_date.into(),
+                venue_id,
+                description: None,
+            },
+            &organizer,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(confirmation.name, "Arctic Monkeys Live");
+    assert_eq!(confirmation.artist, "Arctic Monkeys");
+    assert_eq!(confirmation.venue_id, venue_id);
+    assert_eq!(confirmation.status, "Draft");
+
+    let queried = service
+        .get_event_by_id(confirmation.id, Some(&organizer))
+        .await
+        .unwrap();
+    assert_eq!(queried.organizer_id, organizer.id);
+    assert_eq!(queried.version, 1);
+    assert_eq!(queried.venue_id, Some(venue_id));
+    assert_eq!(queried.venue_map_version, Some(1));
+    assert!(queried.published_at.is_none());
+
+    assert!(matches!(
+        service.get_event_by_id(confirmation.id, None).await,
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_create_event_validation_and_role_errors() {
+    let db = TestDb::new().await;
+    let valid_venue = Uuid::new_v4();
+    let service = service_with(
+        &db.conn,
+        Arc::new(MockVenueClient::new_with_venues(HashSet::from([
+            valid_venue,
+        ]))),
+        pagination(10, 100),
+    );
+    let organizer = identity("ORGANIZER");
+
+    let empty_name = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "   ".to_string(),
+                artist: "Band".to_string(),
+                date: (Utc::now() + Duration::days(10)).into(),
+                venue_id: valid_venue,
+                description: None,
+            },
+            &organizer,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_name, AppError::BadRequest(_)));
+
+    let empty_artist = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "Show".to_string(),
+                artist: "".to_string(),
+                date: (Utc::now() + Duration::days(10)).into(),
+                venue_id: valid_venue,
+                description: None,
+            },
+            &organizer,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_artist, AppError::BadRequest(_)));
+
+    let past_date = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "Show".to_string(),
+                artist: "Band".to_string(),
+                date: (Utc::now() - Duration::days(1)).into(),
+                venue_id: valid_venue,
+                description: None,
+            },
+            &organizer,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(past_date, AppError::BadRequest(_)));
+
+    let missing_venue = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "Show".to_string(),
+                artist: "Band".to_string(),
+                date: (Utc::now() + Duration::days(10)).into(),
+                venue_id: Uuid::new_v4(),
+                description: None,
+            },
+            &organizer,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_venue, AppError::UnprocessableEntity(_)));
+
+    let forbidden = service
+        .create_event(
+            CreateEventRequestDto {
+                name: "Show".to_string(),
+                artist: "Band".to_string(),
+                date: (Utc::now() + Duration::days(10)).into(),
+                venue_id: valid_venue,
+                description: None,
+            },
+            &identity("VENUE_OWNER"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(forbidden, AppError::Forbidden(_)));
+    assert_eq!(count_events(&db.conn).await, 0);
+}
+
+#[tokio::test]
+async fn test_update_event_success_and_ownership_checks() {
+    let db = TestDb::new().await;
     let old_venue = Uuid::new_v4();
     let new_venue = Uuid::new_v4();
-    let allowed = HashSet::from([new_venue]);
-    let venue_client = Arc::new(MockVenueClient::new_with_venues(allowed));
+    let service = service_with(
+        &db.conn,
+        Arc::new(MockVenueClient::new_with_venues(HashSet::from([new_venue]))),
+        pagination(10, 100),
+    );
+    let owner = identity("ORGANIZER");
+    let other_organizer = identity("ORGANIZER");
+    let venue_owner = identity("VENUE_OWNER");
 
-    let organizer = create_partner("ORGANIZER");
-    let event_id = Uuid::new_v4();
-    let original = create_owned_event_with_schedules(event_id, organizer.id, old_venue, 1);
-    mock_repo.insert(original.clone()).await;
+    let event_id = EventSeed::draft(owner.id, "Original Event")
+        .with_artist(Some("Original Artist"))
+        .with_venue(old_venue, 1)
+        .with_event_starts_at(Utc::now() + Duration::days(20))
+        .insert(&db.conn)
+        .await;
 
-    let new_date = Utc::now() + Duration::days(60);
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
+    assert!(matches!(
+        service
+            .update_event(
+                event_id,
+                UpdateEventRequestDto {
+                    name: Some("Forbidden".to_string()),
+                    artist: None,
+                    date: None,
+                    venue_id: None,
+                },
+                &venue_owner,
+            )
+            .await,
+        Err(AppError::Forbidden(_))
+    ));
 
+    assert!(matches!(
+        service
+            .update_event(
+                event_id,
+                UpdateEventRequestDto {
+                    name: Some("Hijacked".to_string()),
+                    artist: None,
+                    date: None,
+                    venue_id: None,
+                },
+                &other_organizer,
+            )
+            .await,
+        Err(AppError::NotFound(_))
+    ));
+
+    let next_date = Utc::now() + Duration::days(60);
     let updated = service
         .update_event(
             event_id,
             UpdateEventRequestDto {
                 name: Some("  Updated Event  ".to_string()),
                 artist: Some("  Updated Artist  ".to_string()),
-                date: Some((new_date).into()),
-                schedule_id: None,
+                date: Some(next_date.into()),
                 venue_id: Some(new_venue),
             },
-            &organizer,
+            &owner,
         )
         .await
         .unwrap();
 
-    assert_eq!(updated.id, original.id);
-    assert_eq!(updated.organizer_id, original.organizer_id);
-    assert_eq!(updated.status, original.status);
-    assert_eq!(updated.created_at, original.created_at);
-    assert!(updated.updated_at > original.updated_at);
+    assert_eq!(updated.id, event_id);
     assert_eq!(updated.name, "Updated Event");
     assert_eq!(updated.artist.as_deref(), Some("Updated Artist"));
-    assert_eq!(updated.venue_id, new_venue);
-    assert_eq!(updated.schedules.len(), 1);
-    assert_eq!(updated.schedules[0].id, original.schedules[0].id);
-    assert_eq!(updated.schedules[0].starts_at, new_date);
-}
-
-#[tokio::test]
-async fn test_update_event_partial_metadata_skips_venue_verification() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let unverified_venue = Uuid::new_v4();
-    let venue_client = Arc::new(MockVenueClient::new_with_venues(HashSet::new()));
-
-    let organizer = create_partner("ORGANIZER");
-    let event_id = Uuid::new_v4();
-    let original = create_owned_event_with_schedules(event_id, organizer.id, unverified_venue, 1);
-    mock_repo.insert(original.clone()).await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let updated = service
-        .update_event(
-            event_id,
-            UpdateEventRequestDto {
-                name: Some("Renamed Only".to_string()),
-                artist: None,
-                date: None,
-                schedule_id: None,
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(updated.name, "Renamed Only");
-    assert_eq!(updated.artist, original.artist);
-    assert_eq!(updated.venue_id, unverified_venue);
-    assert_eq!(updated.schedules, original.schedules);
-
-    let same_venue_updated = service
-        .update_event(
-            event_id,
-            UpdateEventRequestDto {
-                name: None,
-                artist: None,
-                date: None,
-                schedule_id: None,
-                venue_id: Some(unverified_venue),
-            },
-            &organizer,
-        )
-        .await
-        .unwrap();
-    assert_eq!(same_venue_updated.venue_id, unverified_venue);
-}
-
-#[tokio::test]
-async fn test_update_event_wrong_role_forbidden_and_foreign_event_not_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-
-    let owner_organizer = create_partner("ORGANIZER");
-    let other_organizer = create_partner("ORGANIZER");
-    let venue_owner = create_partner("VENUE_OWNER");
-    let event_id = Uuid::new_v4();
-    let original =
-        create_owned_event_with_schedules(event_id, owner_organizer.id, Uuid::new_v4(), 1);
-    mock_repo.insert(original.clone()).await;
-
-    let service = EventService::new(mock_repo.clone(), venue_client, pagination(10, 100));
-    let request = UpdateEventRequestDto {
-        name: Some("Hijacked".to_string()),
-        artist: None,
-        date: None,
-        schedule_id: None,
-        venue_id: None,
-    };
-
-    let err_role = service
-        .update_event(event_id, request.clone(), &venue_owner)
-        .await
-        .unwrap_err();
-    assert!(matches!(err_role, AppError::Forbidden(_)));
-
-    let err_owner = service
-        .update_event(event_id, request, &other_organizer)
-        .await
-        .unwrap_err();
-    assert!(matches!(err_owner, AppError::NotFound(_)));
-
-    let persisted = service.get_event_by_id(event_id).await.unwrap();
-    assert_eq!(persisted.name, original.name);
-}
-
-#[tokio::test]
-async fn test_update_event_not_found_and_validation_errors() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let organizer = create_partner("ORGANIZER");
-    let event_id = Uuid::new_v4();
-    let original = create_owned_event_with_schedules(event_id, organizer.id, Uuid::new_v4(), 1);
-    mock_repo.insert(original).await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-
-    let missing_err = service
-        .update_event(
-            Uuid::new_v4(),
-            UpdateEventRequestDto {
-                name: Some("Valid".to_string()),
-                artist: None,
-                date: None,
-                schedule_id: None,
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(missing_err, AppError::NotFound(_)));
-
-    let invalid_payloads = [
-        UpdateEventRequestDto {
-            name: None,
-            artist: None,
-            date: None,
-            schedule_id: None,
-            venue_id: None,
-        },
-        UpdateEventRequestDto {
-            name: Some("   ".to_string()),
-            artist: None,
-            date: None,
-            schedule_id: None,
-            venue_id: None,
-        },
-        UpdateEventRequestDto {
-            name: Some("a".repeat(256)),
-            artist: None,
-            date: None,
-            schedule_id: None,
-            venue_id: None,
-        },
-        UpdateEventRequestDto {
-            name: None,
-            artist: Some("".to_string()),
-            date: None,
-            schedule_id: None,
-            venue_id: None,
-        },
-        UpdateEventRequestDto {
-            name: None,
-            artist: None,
-            date: Some((Utc::now() - Duration::hours(1)).into()),
-            schedule_id: None,
-            venue_id: None,
-        },
-        UpdateEventRequestDto {
-            name: None,
-            artist: None,
-            date: None,
-            schedule_id: Some(Uuid::new_v4()),
-            venue_id: None,
-        },
-    ];
-
-    for payload in invalid_payloads {
-        let err = service
-            .update_event(event_id, payload, &organizer)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::BadRequest(_)));
-    }
-}
-
-#[tokio::test]
-async fn test_update_event_explicit_schedule_targeting() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let organizer = create_partner("ORGANIZER");
-    let multi_id = Uuid::new_v4();
-    let multi_event = create_owned_event_with_schedules(multi_id, organizer.id, Uuid::new_v4(), 2);
-    let target_schedule_id = multi_event.schedules[1].id;
-    let sibling_starts_at = multi_event.schedules[0].starts_at;
-    mock_repo.insert(multi_event).await;
-
-    let empty_sched_id = Uuid::new_v4();
-    let empty_sched_event =
-        create_owned_event_with_schedules(empty_sched_id, organizer.id, Uuid::new_v4(), 0);
-    mock_repo.insert(empty_sched_event).await;
-
-    let service = EventService::new(mock_repo, venue_client, pagination(10, 100));
-    let future_date = Utc::now() + Duration::days(90);
-
-    let ambiguous_err = service
-        .update_event(
-            multi_id,
-            UpdateEventRequestDto {
-                name: None,
-                artist: None,
-                date: Some((future_date).into()),
-                schedule_id: None,
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(ambiguous_err, AppError::BadRequest(_)));
-
-    let foreign_err = service
-        .update_event(
-            multi_id,
-            UpdateEventRequestDto {
-                name: None,
-                artist: None,
-                date: Some((future_date).into()),
-                schedule_id: Some(Uuid::new_v4()),
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(foreign_err, AppError::UnprocessableEntity(_)));
-
-    let zero_err = service
-        .update_event(
-            empty_sched_id,
-            UpdateEventRequestDto {
-                name: None,
-                artist: None,
-                date: Some((future_date).into()),
-                schedule_id: None,
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(zero_err, AppError::UnprocessableEntity(_)));
-
-    let updated = service
-        .update_event(
-            multi_id,
-            UpdateEventRequestDto {
-                name: None,
-                artist: None,
-                date: Some((future_date).into()),
-                schedule_id: Some(target_schedule_id),
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(updated.schedules[0].starts_at, sibling_starts_at);
-    assert_eq!(updated.schedules[1].starts_at, future_date);
-}
-
-#[tokio::test]
-async fn test_update_event_invalid_changed_venue_and_persistence_failure() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let valid_venue = Uuid::new_v4();
-    let venue_client = Arc::new(MockVenueClient::new_with_venues(HashSet::from([
-        valid_venue,
-    ])));
-    let organizer = create_partner("ORGANIZER");
-    let event_id = Uuid::new_v4();
-    let original = create_owned_event_with_schedules(event_id, organizer.id, valid_venue, 1);
-    mock_repo.insert(original.clone()).await;
-
-    let service = EventService::new(mock_repo.clone(), venue_client, pagination(10, 100));
-
-    let venue_err = service
-        .update_event(
-            event_id,
-            UpdateEventRequestDto {
-                name: Some("Will Fail Venue".to_string()),
-                artist: None,
-                date: None,
-                schedule_id: None,
-                venue_id: Some(Uuid::new_v4()),
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(venue_err, AppError::UnprocessableEntity(_)));
-
-    mock_repo.set_fail_next_update(true);
-    let persistence_err = service
-        .update_event(
-            event_id,
-            UpdateEventRequestDto {
-                name: Some("Will Fail Persistence".to_string()),
-                artist: None,
-                date: Some((Utc::now() + Duration::days(30)).into()),
-                schedule_id: None,
-                venue_id: None,
-            },
-            &organizer,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(persistence_err, AppError::InternalServerError(_)));
-
-    let stored = service.get_event_by_id(event_id).await.unwrap();
-    assert_eq!(stored.name, original.name);
-    assert_eq!(stored.venue_id, original.venue_id);
-    assert_eq!(
-        stored.schedules[0].starts_at,
-        original.schedules[0].starts_at
-    );
+    assert_eq!(updated.venue_id, Some(new_venue));
+    assert_eq!(updated.version, 2);
 }
 
 // ==================== Request times (ADR-010) ====================
@@ -917,31 +544,25 @@ fn test_request_time_that_is_not_a_time_is_400() {
 
 #[test]
 fn test_request_time_that_is_not_a_string_is_rejected_by_parsing() {
-    // A JSON number never becomes a RequestTime; the body extractor turns this into a 400.
     let parsed: Result<RequestTime, _> = serde_json::from_str("1700000000");
     assert!(parsed.is_err());
 }
 
 #[tokio::test]
 async fn test_create_event_date_without_offset_is_422() {
-    let service = EventService::new(
-        Arc::new(MockEventRepository::new()),
-        Arc::new(MockVenueClient::new_permissive()),
-        pagination(10, 100),
-    );
-    let request = CreateEventRequestDto {
-        name: "Arctic Monkeys Live".to_string(),
-        artist: "Arctic Monkeys".to_string(),
-        date: RequestTime("2099-12-01T10:00:00".into()),
-        venue_id: Uuid::new_v4(),
-        description: None,
-        age_policy: None,
-        event_type: None,
-        terms: None,
-    };
-
+    let db = TestDb::new().await;
+    let service = default_service(&db.conn);
     let err = service
-        .create_event(request, &create_partner("ORGANIZER"))
+        .create_event(
+            CreateEventRequestDto {
+                name: "Arctic Monkeys Live".to_string(),
+                artist: "Arctic Monkeys".to_string(),
+                date: RequestTime("2099-12-01T10:00:00".into()),
+                venue_id: Uuid::new_v4(),
+                description: None,
+            },
+            &identity("ORGANIZER"),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::UnprocessableEntity(_)), "{err:?}");
@@ -949,17 +570,10 @@ async fn test_create_event_date_without_offset_is_422() {
 
 #[tokio::test]
 async fn test_update_event_date_without_offset_is_422() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let organizer = create_partner("ORGANIZER");
-    let mut event = create_sample_event(Uuid::new_v4(), "Show", "Scheduled", Uuid::new_v4());
-    event.organizer_id = organizer.id;
-    let event_id = event.id;
-    mock_repo.insert(event).await;
-    let service = EventService::new(
-        mock_repo,
-        Arc::new(MockVenueClient::new_permissive()),
-        pagination(10, 100),
-    );
+    let db = TestDb::new().await;
+    let owner = identity("ORGANIZER");
+    let event_id = EventSeed::draft(owner.id, "Show").insert(&db.conn).await;
+    let service = default_service(&db.conn);
 
     let err = service
         .update_event(
@@ -968,76 +582,11 @@ async fn test_update_event_date_without_offset_is_422() {
                 name: None,
                 artist: None,
                 date: Some(RequestTime("2099-12-01T10:00:00".into())),
-                schedule_id: None,
                 venue_id: None,
             },
-            &organizer,
+            &owner,
         )
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::UnprocessableEntity(_)), "{err:?}");
-}
-
-// ==================== Configured page sizes (ADR-006) ====================
-
-async fn service_with_events(count: usize, page_sizes: PaginationConfig) -> EventService {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_id = Uuid::new_v4();
-    for i in 1..=count {
-        mock_repo
-            .insert(create_sample_event(
-                Uuid::new_v4(),
-                &format!("Show #{i}"),
-                "Scheduled",
-                venue_id,
-            ))
-            .await;
-    }
-    EventService::new(
-        mock_repo,
-        Arc::new(MockVenueClient::new_permissive()),
-        page_sizes,
-    )
-}
-
-fn page_query(page: Option<u64>, per_page: Option<u64>) -> EventPaginationQueryDto {
-    EventPaginationQueryDto {
-        page,
-        per_page,
-        status: None,
-        venue_id: None,
-        organizer_id: None,
-        id: None,
-    }
-}
-
-#[tokio::test]
-async fn test_get_events_uses_configured_default_page_size() {
-    let service = service_with_events(20, pagination(7, 50)).await;
-    let result = service.get_events(page_query(None, None)).await.unwrap();
-
-    assert_eq!(result.per_page, 7);
-    assert_eq!(result.items.len(), 7);
-    assert_eq!(result.total_pages, 3);
-}
-
-#[tokio::test]
-async fn test_get_events_clamps_to_configured_maximum() {
-    let service = service_with_events(60, pagination(7, 50)).await;
-    let result = service
-        .get_events(page_query(None, Some(500)))
-        .await
-        .unwrap();
-
-    assert_eq!(result.per_page, 50);
-    assert_eq!(result.items.len(), 50);
-}
-
-#[tokio::test]
-async fn test_get_events_page_zero_is_page_one() {
-    let service = service_with_events(3, pagination(7, 50)).await;
-    let result = service.get_events(page_query(Some(0), None)).await.unwrap();
-
-    assert_eq!(result.page, 1);
-    assert_eq!(result.items.len(), 3);
 }

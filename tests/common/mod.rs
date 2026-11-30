@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod db;
+pub mod fixtures;
 
 use eventManagement_api::migration::{Migrator, MigratorTrait};
 use sea_orm::{DatabaseConnection, DbErr};

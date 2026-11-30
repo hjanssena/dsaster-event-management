@@ -1,7 +1,5 @@
-//! Authentication through the real router and the real `HS256` verifier (ADR-007).
-//!
-//! One test per scenario of the `authentication` spec. The event data still lives in
-//! `MockEventRepository` until #195 moves these paths to the database (ADR-011).
+//! Authentication through the real router, real `HS256` verifier (ADR-007),
+//! and real PostgreSQL database harness (ADR-011).
 
 mod common;
 
@@ -15,6 +13,7 @@ use axum::{
     routing::get,
 };
 use chrono::{Duration, Utc};
+use sea_orm::DatabaseConnection;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -22,8 +21,8 @@ use eventManagement_api::{
     AppState, api,
     api::auth::MaybeAuthenticated,
     config::{AppConfig, HttpConfig, PaginationConfig},
-    model::dtos::{EventConfirmationDto, EventResponseDto, EventScheduleDto},
-    repository::{EventRepository, MockEventRepository},
+    model::dtos::{EventConfirmationDto, EventResponseDto},
+    repository::SeaOrmEventRepository,
     service::{EventService, Hs256TokenVerifier, MockVenueClient, TokenVerifier},
 };
 
@@ -31,8 +30,11 @@ use common::auth::{
     ORGANIZER_ID, TEST_JWT_SECRET, bearer, expired_token, organizer_bearer, organizer_token,
     rejected_tokens, token_with_role, venue_owner_bearer, verifier, wrong_secret_token,
 };
+use common::db::TestDb;
+use common::fixtures::{EventSeed, count_events};
 
-fn state(repo: Arc<MockEventRepository>, token_verifier: Arc<dyn TokenVerifier>) -> AppState {
+fn state(db: DatabaseConnection, token_verifier: Arc<dyn TokenVerifier>) -> AppState {
+    let repo = Arc::new(SeaOrmEventRepository::new(db.clone()));
     let event_service = Arc::new(EventService::new(
         repo,
         Arc::new(MockVenueClient::new_permissive()),
@@ -42,7 +44,7 @@ fn state(repo: Arc<MockEventRepository>, token_verifier: Arc<dyn TokenVerifier>)
         },
     ));
     AppState {
-        db: sea_orm::DatabaseConnection::Disconnected,
+        db,
         event_service,
         token_verifier,
         ticket_db: None,
@@ -50,9 +52,9 @@ fn state(repo: Arc<MockEventRepository>, token_verifier: Arc<dyn TokenVerifier>)
     }
 }
 
-fn app_with(repo: Arc<MockEventRepository>, token_verifier: Arc<dyn TokenVerifier>) -> Router {
+fn app_with(db: DatabaseConnection, token_verifier: Arc<dyn TokenVerifier>) -> Router {
     api::build_router(
-        state(repo, token_verifier),
+        state(db, token_verifier),
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
@@ -60,8 +62,8 @@ fn app_with(repo: Arc<MockEventRepository>, token_verifier: Arc<dyn TokenVerifie
     )
 }
 
-fn app(repo: Arc<MockEventRepository>) -> Router {
-    app_with(repo, verifier())
+fn app(db: DatabaseConnection) -> Router {
+    app_with(db, verifier())
 }
 
 fn create_body() -> Body {
@@ -108,36 +110,16 @@ fn get_request(uri: &str, authorization: Option<&str>) -> Request<Body> {
     builder.body(Body::empty()).unwrap()
 }
 
-fn owned_event(organizer_id: Uuid) -> EventResponseDto {
-    let created = Utc::now() - Duration::days(1);
-    EventResponseDto {
-        id: Uuid::new_v4(),
+async fn seed_published_owned_event(db: &DatabaseConnection, organizer_id: Uuid) -> Uuid {
+    EventSeed::published(
         organizer_id,
-        venue_id: Uuid::new_v4(),
-        name: "Original name".to_string(),
-        description: None,
-        event_type: "Concert".to_string(),
-        age_policy: "All ages".to_string(),
-        status: "Scheduled".to_string(),
-        terms: None,
-        artist: Some("Original artist".to_string()),
-        schedules: vec![EventScheduleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now() + Duration::days(20),
-            ends_at: None,
-        }],
-        pricing_tiers: vec![],
-        sales: vec![],
-        media: vec![],
-        created_at: created,
-        updated_at: created,
-    }
-}
-
-async fn repo_with(event: &EventResponseDto) -> Arc<MockEventRepository> {
-    let repo = Arc::new(MockEventRepository::new());
-    repo.insert(event.clone()).await;
-    repo
+        Uuid::new_v4(),
+        "Original name",
+        Utc::now() + Duration::days(20),
+    )
+    .with_artist(Some("Original artist"))
+    .insert(db)
+    .await
 }
 
 async fn body_json(response: Response) -> serde_json::Value {
@@ -151,16 +133,12 @@ async fn status_and_body(response: Response) -> (StatusCode, String) {
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn stored(repo: &MockEventRepository, id: Uuid) -> EventResponseDto {
-    repo.find_by_id(id).await.unwrap().unwrap()
-}
-
-async fn stored_count(repo: &MockEventRepository) -> u64 {
-    let query = serde_json::from_value(serde_json::json!({})).unwrap();
-    repo.find_paginated(&query, 1, 100)
+async fn stored(db: &DatabaseConnection, id: Uuid) -> EventResponseDto {
+    SeaOrmEventRepository::new(db.clone())
+        .find_by_id(id)
         .await
         .unwrap()
-        .total_items
+        .unwrap()
 }
 
 /// Headers that carry no usable bearer token.
@@ -176,20 +154,23 @@ fn missing_token_headers() -> Vec<(&'static str, Option<String>)> {
 
 #[tokio::test]
 async fn valid_organizer_token_creates_the_event() {
-    let repo = Arc::new(MockEventRepository::new());
-    let response = app(repo.clone())
+    let db = TestDb::new().await;
+    let response = app(db.conn.clone())
         .oneshot(post(Some(&organizer_bearer(ORGANIZER_ID))))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
-    assert_eq!(stored_count(&repo).await, 1);
+    assert_eq!(count_events(&db.conn).await, 1);
 }
 
 #[tokio::test]
 async fn post_without_a_bearer_token_is_401() {
+    let db = TestDb::new().await;
+    let app = app(db.conn.clone());
+
     for (case, authorization) in missing_token_headers() {
-        let repo = Arc::new(MockEventRepository::new());
-        let response = app(repo.clone())
+        let response = app
+            .clone()
             .oneshot(post(authorization.as_deref()))
             .await
             .unwrap();
@@ -199,15 +180,18 @@ async fn post_without_a_bearer_token_is_401() {
             "Missing bearer token",
             "{case}"
         );
-        assert_eq!(stored_count(&repo).await, 0, "{case}");
+        assert_eq!(count_events(&db.conn).await, 0, "{case}");
     }
 }
 
 #[tokio::test]
 async fn post_with_a_rejected_token_is_401() {
+    let db = TestDb::new().await;
+    let app = app(db.conn.clone());
+
     for (case, token) in rejected_tokens() {
-        let repo = Arc::new(MockEventRepository::new());
-        let response = app(repo.clone())
+        let response = app
+            .clone()
             .oneshot(post(Some(&bearer(&token))))
             .await
             .unwrap();
@@ -217,15 +201,15 @@ async fn post_with_a_rejected_token_is_401() {
             "Invalid or expired token",
             "{case}"
         );
-        assert_eq!(stored_count(&repo).await, 0, "{case}");
+        assert_eq!(count_events(&db.conn).await, 0, "{case}");
     }
 }
 
 #[tokio::test]
 async fn patch_with_a_missing_or_rejected_token_is_401_and_changes_nothing() {
-    let event = owned_event(ORGANIZER_ID);
-    let repo = repo_with(&event).await;
-    let app = app(repo.clone());
+    let db = TestDb::new().await;
+    let event_id = seed_published_owned_event(&db.conn, ORGANIZER_ID).await;
+    let app = app(db.conn.clone());
 
     let mut cases = missing_token_headers();
     cases.extend(
@@ -236,20 +220,20 @@ async fn patch_with_a_missing_or_rejected_token_is_401_and_changes_nothing() {
     for (case, authorization) in cases {
         let response = app
             .clone()
-            .oneshot(patch(event.id, authorization.as_deref()))
+            .oneshot(patch(event_id, authorization.as_deref()))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
         assert!(body_json(response).await["error"].is_string(), "{case}");
     }
-    assert_eq!(stored(&repo, event.id).await.name, "Original name");
+    assert_eq!(stored(&db.conn, event_id).await.name, "Original name");
 }
 
 // --- No mock tokens in any environment ---------------------------------------
 
 #[tokio::test]
 async fn mock_token_is_401() {
-    let response = app(Arc::new(MockEventRepository::new()))
+    let response = app(DatabaseConnection::Disconnected)
         .oneshot(post(Some(&format!("Bearer mock:{ORGANIZER_ID}"))))
         .await
         .unwrap();
@@ -272,7 +256,7 @@ async fn legacy_mock_flag_changes_nothing() {
     let verifier: Arc<dyn TokenVerifier> =
         Arc::new(Hs256TokenVerifier::new(&config.auth.jwt_secret));
 
-    let response = app_with(Arc::new(MockEventRepository::new()), verifier)
+    let response = app_with(DatabaseConnection::Disconnected, verifier)
         .oneshot(post(Some(&format!("Bearer mock:{ORGANIZER_ID}"))))
         .await
         .unwrap();
@@ -283,8 +267,8 @@ async fn legacy_mock_flag_changes_nothing() {
 
 #[tokio::test]
 async fn caller_unknown_to_event_service_is_accepted() {
-    // A subject never seen before, and no Auth Service anywhere in this test.
-    let response = app(Arc::new(MockEventRepository::new()))
+    let db = TestDb::new().await;
+    let response = app(db.conn.clone())
         .oneshot(post(Some(&organizer_bearer(Uuid::new_v4()))))
         .await
         .unwrap();
@@ -295,9 +279,9 @@ async fn caller_unknown_to_event_service_is_accepted() {
 
 #[tokio::test]
 async fn created_event_belongs_to_the_token_subject() {
+    let db = TestDb::new().await;
     let sub = Uuid::new_v4();
-    let repo = Arc::new(MockEventRepository::new());
-    let response = app(repo.clone())
+    let response = app(db.conn.clone())
         .oneshot(post(Some(&organizer_bearer(sub))))
         .await
         .unwrap();
@@ -305,38 +289,39 @@ async fn created_event_belongs_to_the_token_subject() {
 
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let confirmation: EventConfirmationDto = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(stored(&repo, confirmation.id).await.organizer_id, sub);
+    assert_eq!(stored(&db.conn, confirmation.id).await.organizer_id, sub);
 }
 
 // --- Organizer role required ---------------------------------------------------
 
 #[tokio::test]
 async fn venue_owner_token_is_403_on_post_and_creates_nothing() {
-    let repo = Arc::new(MockEventRepository::new());
-    let response = app(repo.clone())
+    let db = TestDb::new().await;
+    let response = app(db.conn.clone())
         .oneshot(post(Some(&venue_owner_bearer())))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(stored_count(&repo).await, 0);
+    assert_eq!(count_events(&db.conn).await, 0);
 }
 
 #[tokio::test]
 async fn venue_owner_token_is_403_on_patch_and_changes_nothing() {
-    let event = owned_event(ORGANIZER_ID);
-    let repo = repo_with(&event).await;
-    let response = app(repo.clone())
-        .oneshot(patch(event.id, Some(&venue_owner_bearer())))
+    let db = TestDb::new().await;
+    let event_id = seed_published_owned_event(&db.conn, ORGANIZER_ID).await;
+    let response = app(db.conn.clone())
+        .oneshot(patch(event_id, Some(&venue_owner_bearer())))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(stored(&repo, event.id).await.name, "Original name");
+    assert_eq!(stored(&db.conn, event_id).await.name, "Original name");
 }
 
 #[tokio::test]
 async fn role_in_another_case_is_accepted() {
+    let db = TestDb::new().await;
     let token = token_with_role(Uuid::new_v4(), "organizer");
-    let response = app(Arc::new(MockEventRepository::new()))
+    let response = app(db.conn.clone())
         .oneshot(post(Some(&bearer(&token))))
         .await
         .unwrap();
@@ -347,21 +332,21 @@ async fn role_in_another_case_is_accepted() {
 
 #[tokio::test]
 async fn editing_another_organizers_event_is_404_like_a_missing_event() {
-    let event = owned_event(Uuid::new_v4());
-    let repo = repo_with(&event).await;
-    let app = app(repo.clone());
+    let db = TestDb::new().await;
+    let event_id = seed_published_owned_event(&db.conn, Uuid::new_v4()).await;
+    let app = app(db.conn.clone());
 
     let foreign = app
         .clone()
-        .oneshot(patch(event.id, Some(&organizer_bearer(ORGANIZER_ID))))
+        .oneshot(patch(event_id, Some(&organizer_bearer(ORGANIZER_ID))))
         .await
         .unwrap();
     assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         body_json(foreign).await["error"],
-        format!("Event with ID {} not found", event.id)
+        format!("Event with ID {event_id} not found")
     );
-    assert_eq!(stored(&repo, event.id).await.name, "Original name");
+    assert_eq!(stored(&db.conn, event_id).await.name, "Original name");
 
     let missing_id = Uuid::new_v4();
     let missing = app
@@ -389,8 +374,9 @@ fn bad_tokens_for_public_endpoints() -> Vec<String> {
 
 #[tokio::test]
 async fn invalid_token_on_the_public_list_is_anonymous() {
-    let event = owned_event(ORGANIZER_ID);
-    let app = app(repo_with(&event).await);
+    let db = TestDb::new().await;
+    seed_published_owned_event(&db.conn, ORGANIZER_ID).await;
+    let app = app(db.conn.clone());
 
     let anonymous = status_and_body(
         app.clone()
@@ -415,9 +401,10 @@ async fn invalid_token_on_the_public_list_is_anonymous() {
 
 #[tokio::test]
 async fn invalid_token_on_an_event_read_is_anonymous() {
-    let event = owned_event(ORGANIZER_ID);
-    let app = app(repo_with(&event).await);
-    let uri = format!("/api/v1/events/{}", event.id);
+    let db = TestDb::new().await;
+    let event_id = seed_published_owned_event(&db.conn, ORGANIZER_ID).await;
+    let app = app(db.conn.clone());
+    let uri = format!("/api/v1/events/{event_id}");
 
     let anonymous =
         status_and_body(app.clone().oneshot(get_request(&uri, None)).await.unwrap()).await;
@@ -446,7 +433,7 @@ async fn whoami(MaybeAuthenticated(caller): MaybeAuthenticated) -> String {
 async fn optional_authentication_identifies_valid_callers_only() {
     let app = Router::new()
         .route("/whoami", get(whoami))
-        .with_state(state(Arc::new(MockEventRepository::new()), verifier()));
+        .with_state(state(DatabaseConnection::Disconnected, verifier()));
 
     let sub = Uuid::new_v4();
     let valid = status_and_body(
@@ -496,7 +483,7 @@ async fn organizer_fk_exists(conn: &sea_orm::DatabaseConnection) -> bool {
 #[tokio::test]
 async fn events_accept_an_organizer_that_is_not_a_partner() {
     use sea_orm::ConnectionTrait;
-    let db = common::db::TestDb::new().await;
+    let db = TestDb::new().await;
 
     assert!(!organizer_fk_exists(&db.conn).await);
     db.conn
@@ -513,7 +500,7 @@ async fn events_accept_an_organizer_that_is_not_a_partner() {
 #[tokio::test]
 async fn rolling_back_the_migration_restores_the_organizer_key() {
     use eventManagement_api::migration::{Migrator, MigratorTrait};
-    let db = common::db::TestDb::new().await;
+    let db = TestDb::new().await;
 
     Migrator::down(&db.conn, Some(2)).await.unwrap();
     assert!(organizer_fk_exists(&db.conn).await);
