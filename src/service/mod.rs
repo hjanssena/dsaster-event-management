@@ -1,3 +1,4 @@
+pub mod event_rules;
 pub mod event_srv;
 pub mod request_time;
 pub mod token_verifier;
