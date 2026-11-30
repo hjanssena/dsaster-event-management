@@ -62,10 +62,12 @@ Every error returns a JSON body with an `error` message.
         crate::api::event_api::get_events,
         crate::api::event_api::get_my_events,
         crate::api::event_api::get_event_by_id,
+        crate::api::event_api::create_event,
     ),
     components(
         schemas(
             crate::model::dtos::EventDto,
+            crate::model::dtos::CreateEventRequest,
             crate::model::dtos::ZoneDto,
             crate::model::dtos::SalesWindowDto,
             crate::model::dtos::EventSummaryDto,

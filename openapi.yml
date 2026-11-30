@@ -119,6 +119,74 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponseDto'
+    post:
+      tags:
+      - events
+      summary: Create a draft.
+      description: |-
+        Requires an organizer token and an `Idempotency-Key` header with a UUID you
+        create for this event form. Only `name` is required. Repeating the request with
+        the same key and body returns the first response instead of a second draft.
+      operationId: create_event
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: UUID created by the client for this event form; reuse it on every retry
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEventRequest'
+        required: true
+      responses:
+        '201':
+          description: The new draft, or the first response of a repeat with the same key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventDto'
+        '400':
+          description: Missing or malformed Idempotency-Key, malformed JSON, or a server-owned or unknown field
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '401':
+          description: Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '403':
+          description: The token's role is not ORGANIZER
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '422':
+          description: A field breaks its limit, a time has no offset, doors open after the show, or the key was used with a different request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+        '503':
+          description: Timed out, including waiting for a repeat of this key; see Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponseDto'
+      security:
+      - bearer_auth: []
   /api/v1/events/mine:
     get:
       tags:
@@ -268,6 +336,51 @@ paths:
                 version: 0.1.0
 components:
   schemas:
+    CreateEventRequest:
+      type: object
+      description: |-
+        Body of `POST /api/v1/events`. Only `name` is required; it is checked by the
+        service so a missing name gets `422`. Any other field gets `400`.
+      properties:
+        artist:
+          type: string
+          description: Headliner, 1–200 characters. Required to schedule.
+          nullable: true
+        description:
+          type: string
+          description: Free text, at most 5,000 characters.
+          nullable: true
+        doors_open_at:
+          type: string
+          format: date-time
+          description: 'When doors open: RFC 3339 with an offset, not later than `event_starts_at`.'
+          nullable: true
+        event_starts_at:
+          type: string
+          format: date-time
+          description: 'When the show starts: RFC 3339 with an offset. Required to schedule.'
+          example: 2099-07-15T20:00:00-06:00
+          nullable: true
+        name:
+          type: string
+          description: Event name, 1–200 characters. Required.
+          example: Summer Night
+          nullable: true
+        poster_url:
+          type: string
+          description: Absolute `https://` URL, at most 2,048 characters.
+          nullable: true
+        support_acts:
+          type: array
+          items:
+            type: string
+          description: 'Opening acts in billing order: at most 20, each 1–200 characters.'
+          nullable: true
+        tour:
+          type: string
+          description: Tour name, 1–200 characters.
+          nullable: true
+      additionalProperties: false
     ErrorResponseDto:
       type: object
       required:

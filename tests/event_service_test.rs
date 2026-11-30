@@ -72,6 +72,8 @@ async fn service_with_events(
             default_page_size,
             max_page_size,
         },
+        common::VISIBILITY_LEAD_DAYS,
+        common::IDEMPOTENCY_KEY_TTL,
     )
 }
 

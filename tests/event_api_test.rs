@@ -532,37 +532,6 @@ async fn soft_deleted_zones_are_hidden() {
     assert_eq!(zone_ids, vec!["z-pit"]);
 }
 
-// ==================== Authoring endpoints absent ====================
-
-#[tokio::test]
-async fn legacy_create_and_edit_are_405() {
-    let db = TestDb::new().await;
-    let app = common::app(&db.conn);
-    for (method, uri) in [
-        ("POST", "/api/v1/events".to_string()),
-        ("PATCH", format!("/api/v1/events/{}", Uuid::new_v4())),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(&uri)
-                    .header(header::AUTHORIZATION, organizer_bearer(ORGANIZER_ID))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::METHOD_NOT_ALLOWED,
-            "{method} {uri}"
-        );
-    }
-}
-
 // ==================== Organizer's own list ====================
 
 #[tokio::test]

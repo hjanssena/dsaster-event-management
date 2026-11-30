@@ -30,3 +30,5 @@ async-trait = "0.1"
 reqwest = { version = "0.12", features = ["json"] }
 # HS256 JWT verification and signing (ADR-007)
 jsonwebtoken = "9.3"
+# SHA-256 of create requests for Idempotency-Key (data model §4); already built by sqlx
+sha2 = "0.10"

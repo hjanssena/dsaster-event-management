@@ -2,27 +2,121 @@
 //! caller's verified identity (ADR-007).
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::PaginationConfig;
 use crate::core::error::AppError;
 use crate::model::dtos::{
-    EventDto, EventSummaryDto, MyEventSummaryDto, MyEventsQuery, PaginatedEventSummaryResponse,
-    PaginatedMyEventSummaryResponse, PublicEventsQuery,
+    CreateEventRequest, EventDto, EventSummaryDto, MyEventSummaryDto, MyEventsQuery,
+    PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse, PublicEventsQuery,
 };
-use crate::repository::{EventRepository, PublishedFilter};
+use crate::repository::{
+    CreateOutcome, EventRepository, IdempotencyRecord, NewEvent, PublishedFilter,
+};
 use crate::service::Identity;
+use crate::service::event_rules::{self, ShowDetails};
+
+/// The response to a create: `201` for a new draft, or the stored response of a
+/// repeat with the same `Idempotency-Key`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateResponse {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
+impl From<ShowDetails> for NewEvent {
+    fn from(details: ShowDetails) -> Self {
+        NewEvent {
+            name: details.name,
+            artist: details.artist,
+            tour: details.tour,
+            support_acts: details.support_acts,
+            event_starts_at: details.event_starts_at,
+            doors_open_at: details.doors_open_at,
+            description: details.description,
+            poster_url: details.poster_url,
+        }
+    }
+}
+
+/// SHA-256 hex of the validated request, so field order, whitespace and trimming
+/// do not change it (data model §4).
+fn request_hash(details: &ShowDetails) -> Result<String, AppError> {
+    let bytes = serde_json::to_vec(details)
+        .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
 
 #[derive(Clone)]
 pub struct EventService {
     repo: Arc<dyn EventRepository>,
     pagination: PaginationConfig,
+    /// `EVENT_VISIBILITY_LEAD_DAYS`: days before sales open when an event is published (C6).
+    #[allow(dead_code)] // Read by the publication step of the edit path.
+    visibility_lead_days: u32,
+    /// `IDEMPOTENCY_KEY_TTL_HOURS`, in whole hours.
+    idempotency_ttl_hours: i32,
 }
 
 impl EventService {
-    pub fn new(repo: Arc<dyn EventRepository>, pagination: PaginationConfig) -> Self {
-        Self { repo, pagination }
+    pub fn new(
+        repo: Arc<dyn EventRepository>,
+        pagination: PaginationConfig,
+        visibility_lead_days: u32,
+        idempotency_key_ttl: Duration,
+    ) -> Self {
+        let hours = idempotency_key_ttl.as_secs() / 3600;
+        Self {
+            repo,
+            pagination,
+            visibility_lead_days,
+            idempotency_ttl_hours: i32::try_from(hours).unwrap_or(i32::MAX),
+        }
+    }
+
+    fn require_organizer(caller: &Identity) -> Result<(), AppError> {
+        if caller.is_organizer() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Only organizers can manage events".to_string(),
+            ))
+        }
+    }
+
+    /// Creates a draft for the caller (C1). A repeat with the same
+    /// `Idempotency-Key` and request returns the first response (ADR-008).
+    pub async fn create_event(
+        &self,
+        caller: &Identity,
+        key: Uuid,
+        request: CreateEventRequest,
+    ) -> Result<CreateResponse, AppError> {
+        Self::require_organizer(caller)?;
+        // Validated before the key is stored, so a rejected create keeps no key.
+        let details = event_rules::validate_create(&request)?;
+        let idempotency = IdempotencyRecord {
+            key,
+            request_hash: request_hash(&details)?,
+            ttl_hours: self.idempotency_ttl_hours,
+        };
+        match self
+            .repo
+            .create_draft(caller.id, idempotency, details.into())
+            .await?
+        {
+            CreateOutcome::Created(body) => Ok(CreateResponse { status: 201, body }),
+            CreateOutcome::Replayed { status, body } => Ok(CreateResponse { status, body }),
+            CreateOutcome::Mismatch => Err(AppError::UnprocessableEntity(
+                "This Idempotency-Key was already used with a different request".to_string(),
+            )),
+        }
     }
 
     /// `page` defaults to 1 (0 counts as 1); `per_page` defaults to
@@ -90,11 +184,7 @@ impl EventService {
         caller: &Identity,
         query: MyEventsQuery,
     ) -> Result<PaginatedMyEventSummaryResponse, AppError> {
-        if !caller.is_organizer() {
-            return Err(AppError::Forbidden(
-                "Only organizers have events".to_string(),
-            ));
-        }
+        Self::require_organizer(caller)?;
         let (page, per_page) = self.page_and_size(query.page, query.per_page);
         let found = self
             .repo

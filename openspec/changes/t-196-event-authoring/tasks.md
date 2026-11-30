@@ -19,7 +19,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 2. Create
 
-- [ ] 2.1 Add `sha2` 0.10 as a direct dependency.
+- [x] 2.1 Add `sha2` 0.10 as a direct dependency.
   - Add the `IdempotencyKey` extractor, `EventRepository::create_draft` with the idempotency lifecycle (design §5), `EventService::create_event` and the `POST /` handler.
   - Wire `visibility_lead_days` and `idempotency_key_ttl` through `EventService::new`, `main.rs` and `common::state_with` (design §6).
   - Update utoipa and `ApiDoc`, and regenerate `openapi.yml`.

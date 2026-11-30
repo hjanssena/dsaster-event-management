@@ -198,6 +198,19 @@ async fn own_list_belongs_to_the_token_subject() {
     assert_eq!(page["items"][0]["id"], mine.id.to_string());
 }
 
+#[tokio::test]
+async fn created_event_belongs_to_the_token_subject() {
+    let db = TestDb::new().await;
+    let sub = Uuid::new_v4();
+    let (status, body) = common::send(
+        &common::app(&db.conn),
+        common::create_request(&organizer_bearer(sub), &serde_json::json!({"name": "Mine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["organizer_id"], sub.to_string());
+}
+
 // --- Organizer role required ---------------------------------------------------
 
 #[tokio::test]
@@ -208,6 +221,21 @@ async fn venue_owner_token_is_403_on_mine() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn venue_owner_cannot_create() {
+    let db = TestDb::new().await;
+    let (status, _) = common::send(
+        &common::app(&db.conn),
+        common::create_request(
+            &venue_owner_bearer(),
+            &serde_json::json!({"name": "Theirs"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(common::event_count(&db.conn).await, 0);
 }
 
 #[tokio::test]

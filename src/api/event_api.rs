@@ -1,17 +1,23 @@
 //! Event read endpoints (contract, "Public endpoints" and `GET /api/v1/events/mine`).
 
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::auth::{Authenticated, MaybeAuthenticated};
-use crate::api::extract::{ApiPath, ApiQuery};
+use crate::api::extract::{ApiJson, ApiPath, ApiQuery, IdempotencyKey};
 use crate::core::error::AppError;
 #[allow(unused_imports)]
 use crate::core::error::ErrorResponseDto;
 use crate::model::dtos::{
-    EventDto, MyEventsQuery, PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse,
-    PublicEventsQuery,
+    CreateEventRequest, EventDto, MyEventsQuery, PaginatedEventSummaryResponse,
+    PaginatedMyEventSummaryResponse, PublicEventsQuery,
 };
 
 /// Get one event.
@@ -101,10 +107,50 @@ pub async fn get_my_events(
     ))
 }
 
+/// Create a draft.
+///
+/// Requires an organizer token and an `Idempotency-Key` header with a UUID you
+/// create for this event form. Only `name` is required. Repeating the request with
+/// the same key and body returns the first response instead of a second draft.
+#[utoipa::path(
+    post,
+    path = "/api/v1/events",
+    request_body = CreateEventRequest,
+    params(
+        ("Idempotency-Key" = Uuid, Header, description = "UUID created by the client for this event form; reuse it on every retry")
+    ),
+    responses(
+        (status = 201, description = "The new draft, or the first response of a repeat with the same key", body = EventDto),
+        (status = 400, description = "Missing or malformed Idempotency-Key, malformed JSON, or a server-owned or unknown field", body = ErrorResponseDto),
+        (status = 401, description = "Missing bearer token, or a token that is not a valid, unexpired HS256 Auth Service token", body = ErrorResponseDto),
+        (status = 403, description = "The token's role is not ORGANIZER", body = ErrorResponseDto),
+        (status = 422, description = "A field breaks its limit, a time has no offset, doors open after the show, or the key was used with a different request", body = ErrorResponseDto),
+        (status = 503, description = "Timed out, including waiting for a repeat of this key; see Retry-After", body = ErrorResponseDto),
+        (status = 500, description = "Internal server error", body = ErrorResponseDto)
+    ),
+    security(
+        ("bearer_auth" = [])
+    ),
+    tag = "events"
+)]
+pub async fn create_event(
+    State(state): State<AppState>,
+    Authenticated(caller): Authenticated,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiJson(request): ApiJson<CreateEventRequest>,
+) -> Result<Response, AppError> {
+    let created = state
+        .event_service
+        .create_event(&caller, key, request)
+        .await?;
+    let status = StatusCode::from_u16(created.status).unwrap_or(StatusCode::CREATED);
+    Ok((status, Json(created.body)).into_response())
+}
+
 /// Event routes, mounted under `/api/v1/events` and the `/events` alias.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/", get(get_events))
+        .route("/", get(get_events).post(create_event))
         .route("/mine", get(get_my_events))
         .route("/:id", get(get_event_by_id))
 }
