@@ -17,7 +17,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 2. Token verification
 
-- [ ] 2.1 Add `jsonwebtoken` 9.x to `Cargo.toml` (the proposal states why). In `src/service/token_verifier.rs`, add `Identity` (`id`, `role`, `is_organizer()`), make `TokenVerifier::verify` synchronous and return `Identity`, and add `Hs256TokenVerifier` and `sign_token` (design §1, §2, §7). Adapt `MockTokenVerifier` to the new signature so the crate still builds. It is deleted in 3.1.
+- [x] 2.1 Add `jsonwebtoken` 9.x to `Cargo.toml` (the proposal states why). In `src/service/token_verifier.rs`, add `Identity` (`id`, `role`, `is_organizer()`), make `TokenVerifier::verify` synchronous and return `Identity`, and add `Hs256TokenVerifier` and `sign_token` (design §1, §2, §7). Adapt `MockTokenVerifier` to the new signature so the crate still builds. It is deleted in 3.1.
   - Verify with unit tests in `token_verifier.rs`:
     - a token from `sign_token` verifies to its `sub` and `role`
     - expired, wrong secret, `HS512`, `alg: none`, no `exp`, no `role`, non-UUID `sub`, `not-a-jwt` and `mock:<uuid>` each give `AppError::Unauthorized` with the same message

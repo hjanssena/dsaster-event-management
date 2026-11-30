@@ -26,7 +26,7 @@ impl AuthService {
     /// Verifica el token y valida que el partner exista (VE-08).
     /// La identidad se obtiene solo del token, nunca del body de la petición.
     pub async fn authenticate(&self, token: &str) -> Result<partner::Model, AppError> {
-        let partner_id = self.token_verifier.verify(token).await?;
+        let partner_id = self.token_verifier.verify(token)?.id;
 
         self.partner_repo
             .find_by_id(partner_id)
