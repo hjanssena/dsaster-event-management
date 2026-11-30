@@ -53,7 +53,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 5. Integration checks
 
-- [ ] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-197-venue-zones --strict`. Confirm:
+- [x] 5.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` running and `TEST_DATABASE_URL` set. Run `openspec validate t-197-venue-zones --strict`. Confirm:
   - `openapi.yml` matches `cargo run --bin generate_openapi`
   - `grep -rn "MockVenueClient\|MOCK_VENUE_SERVICE\|VENUE_SERVICE_TOKEN\|verify_venue_exists" src tests` finds nothing
   - only the files in proposal.md (Impact) changed
