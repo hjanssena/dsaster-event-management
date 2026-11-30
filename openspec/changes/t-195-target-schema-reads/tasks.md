@@ -55,7 +55,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 4. Error tests and docs
 
-- [ ] 4.1 Move the ADR-010 JSON-body tests (invalid JSON, wrong type, missing field, missing `Content-Type`) to a test-only `POST` route using `ApiJson` in `tests/foundation_test.rs`, wrapped in `api::middleware::apply` (design §6). Verify each gets `400` with a JSON body.
+- [x] 4.1 Move the ADR-010 JSON-body tests (invalid JSON, wrong type, missing field, missing `Content-Type`) to a test-only `POST` route using `ApiJson` in `tests/foundation_test.rs`, wrapped in `api::middleware::apply` (design §6). Verify each gets `400` with a JSON body.
   - Update the Swagger description in `src/openapi.rs`:
     - the reads and `GET /mine`
     - how to get a token
