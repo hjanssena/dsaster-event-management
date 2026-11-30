@@ -1,262 +1,115 @@
-use chrono::Utc;
+//! Event use cases. Role, ownership and visibility are decided here, from the
+//! caller's verified identity (ADR-007).
+
 use std::sync::Arc;
+
 use uuid::Uuid;
 
 use crate::config::PaginationConfig;
 use crate::core::error::AppError;
 use crate::model::dtos::{
-    CreateEventRequestDto, EventConfirmationDto, EventPaginationQueryDto, EventResponseDto,
-    EventScheduleDto, EventUpdateChanges, PaginatedEventSummaryResponse, UpdateEventRequestDto,
+    EventDto, EventSummaryDto, MyEventSummaryDto, MyEventsQuery, PaginatedEventSummaryResponse,
+    PaginatedMyEventSummaryResponse, PublicEventsQuery,
 };
-use crate::repository::EventRepository;
-use crate::service::request_time::parse_request_time;
-use crate::service::{Identity, VenueClient};
+use crate::repository::{EventRepository, PublishedFilter};
+use crate::service::Identity;
 
-fn validate_non_empty_text(value: String, field_label: &str) -> Result<String, AppError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::BadRequest(format!(
-            "{} cannot be empty",
-            field_label
-        )));
-    }
-    if trimmed.chars().count() > 255 {
-        return Err(AppError::BadRequest(format!(
-            "{} cannot exceed 255 characters",
-            field_label
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn resolve_target_schedule(
-    schedules: &[EventScheduleDto],
-    requested_id: Option<Uuid>,
-) -> Result<Uuid, AppError> {
-    match requested_id {
-        Some(target_id) => {
-            if schedules.iter().any(|schedule| schedule.id == target_id) {
-                Ok(target_id)
-            } else {
-                Err(AppError::UnprocessableEntity(
-                    "Target schedule does not belong to this event".to_string(),
-                ))
-            }
-        }
-        None => match schedules {
-            [single] => Ok(single.id),
-            [] => Err(AppError::UnprocessableEntity(
-                "Event has no schedule to update".to_string(),
-            )),
-            _ => Err(AppError::BadRequest(
-                "Multiple schedules exist; schedule_id is required to update date".to_string(),
-            )),
-        },
-    }
-}
-
-/// Capa de lógica de negocio y casos de uso para eventos
 #[derive(Clone)]
 pub struct EventService {
     repo: Arc<dyn EventRepository>,
-    venue_client: Arc<dyn VenueClient>,
     pagination: PaginationConfig,
 }
 
 impl EventService {
-    pub fn new(
-        repo: Arc<dyn EventRepository>,
-        venue_client: Arc<dyn VenueClient>,
-        pagination: PaginationConfig,
-    ) -> Self {
-        Self {
-            repo,
-            venue_client,
-            pagination,
-        }
+    pub fn new(repo: Arc<dyn EventRepository>, pagination: PaginationConfig) -> Self {
+        Self { repo, pagination }
     }
 
-    /// Obtiene los detalles completos de un evento específico por su ID.
-    /// Si no existe, retorna AppError::NotFound.
-    pub async fn get_event_by_id(&self, id: Uuid) -> Result<EventResponseDto, AppError> {
-        match self.repo.find_by_id(id).await? {
-            Some(event) => Ok(event),
-            None => Err(AppError::NotFound(format!(
-                "Event with ID {} not found",
-                id
-            ))),
-        }
-    }
-
-    /// Obtiene eventos de forma paginada aplicando filtros opcionales (incluyendo id específico).
-    /// `page` defaults to 1 (0 counts as 1); `per_page` defaults to `EVENTS_PAGE_SIZE_DEFAULT`
-    /// and is clamped to between 1 and `EVENTS_PAGE_SIZE_MAX` (ADR-006).
-    pub async fn get_events(
-        &self,
-        mut query: EventPaginationQueryDto,
-    ) -> Result<PaginatedEventSummaryResponse, AppError> {
-        let page = query.page.unwrap_or(1).max(1);
-        let per_page = query
-            .per_page
+    /// `page` defaults to 1 (0 counts as 1); `per_page` defaults to
+    /// `EVENTS_PAGE_SIZE_DEFAULT` and is clamped to 1 through `EVENTS_PAGE_SIZE_MAX`.
+    fn page_and_size(&self, page: Option<u64>, per_page: Option<u64>) -> (u64, u64) {
+        let page = page.unwrap_or(1).max(1);
+        let per_page = per_page
             .unwrap_or(self.pagination.default_page_size)
             .clamp(1, self.pagination.max_page_size);
-
-        query.page = Some(page);
-        query.per_page = Some(per_page);
-
-        self.repo.find_paginated(&query, page, per_page).await
+        (page, per_page)
     }
 
-    /// Registra y crea un nuevo evento en el sistema a nombre del organizador autenticado.
-    /// Valida rol, nombre, artista, fecha de calendario futura y existencia del recinto con Venue Service.
-    pub async fn create_event(
-        &self,
-        dto: CreateEventRequestDto,
-        organizer: &Identity,
-    ) -> Result<EventConfirmationDto, AppError> {
-        // 0. Only organizers can register events (ADR-007); the role comes from the token
-        if !organizer.is_organizer() {
-            return Err(AppError::Forbidden(
-                "Only organizers can register events".to_string(),
-            ));
-        }
-
-        // Times are parsed before any other check: no offset is 422, not a time is 400 (ADR-010)
-        let date = parse_request_time(&dto.date, "date")?;
-
-        // 1. Validar nombre no vacío
-        if dto.name.trim().is_empty() {
-            return Err(AppError::BadRequest(
-                "Event name cannot be empty".to_string(),
-            ));
-        }
-
-        // 2. Validar artista no vacío
-        if dto.artist.trim().is_empty() {
-            return Err(AppError::BadRequest(
-                "Artist name cannot be empty".to_string(),
-            ));
-        }
-
-        // 3. Validar fecha válida en calendario (debe ser futura)
-        let now = Utc::now();
-        if date <= now {
-            return Err(AppError::BadRequest(
-                "Event date must be a valid future calendar date".to_string(),
-            ));
-        }
-
-        // 4. Validar existencia del recinto en Venue Service
-        let venue_exists = self.venue_client.verify_venue_exists(dto.venue_id).await?;
-        if !venue_exists {
-            return Err(AppError::UnprocessableEntity(
-                "Venue does not exist or is invalid".to_string(),
-            ));
-        }
-
-        // 5. El organizador se obtiene de la sesión, nunca del formulario (VE-06)
-        let organizer_id = organizer.id;
-        let event_id = Uuid::new_v4();
-
-        // 6. Persistir atómicamente en base de datos
-        self.repo
-            .create_event(&dto, date, event_id, organizer_id)
-            .await
+    fn not_found(id: Uuid) -> AppError {
+        AppError::NotFound(format!("Event with ID {id} not found"))
     }
 
-    pub async fn update_event(
+    /// One event. A published event is returned to anyone; an unpublished one only to
+    /// its owner's organizer token. Everyone else gets the same `404` as a missing id.
+    pub async fn get_event(
         &self,
         id: Uuid,
-        dto: UpdateEventRequestDto,
-        organizer: &Identity,
-    ) -> Result<EventResponseDto, AppError> {
-        if !organizer.is_organizer() {
-            return Err(AppError::Forbidden(
-                "Only organizers can update events".to_string(),
-            ));
-        }
-
-        // Another organizer's event is answered like a missing one, so its existence
-        // is not revealed (ADR-007).
-        let existing = match self.repo.find_by_id(id).await? {
-            Some(event) if event.organizer_id == organizer.id => event,
-            _ => {
-                return Err(AppError::NotFound(format!(
-                    "Event with ID {} not found",
-                    id
-                )));
-            }
-        };
-
-        if dto.name.is_none()
-            && dto.artist.is_none()
-            && dto.date.is_none()
-            && dto.schedule_id.is_none()
-            && dto.venue_id.is_none()
-        {
-            return Err(AppError::BadRequest(
-                "At least one updatable field must be provided".to_string(),
-            ));
-        }
-
-        if dto.schedule_id.is_some() && dto.date.is_none() {
-            return Err(AppError::BadRequest(
-                "schedule_id requires date to be provided".to_string(),
-            ));
-        }
-
-        let name = dto
-            .name
-            .map(|value| validate_non_empty_text(value, "Event name"))
-            .transpose()?;
-
-        let artist = dto
-            .artist
-            .map(|value| validate_non_empty_text(value, "Artist name"))
-            .transpose()?;
-
-        // No offset is 422, not a time is 400 (ADR-010)
-        let new_date = dto
-            .date
-            .as_ref()
-            .map(|date| parse_request_time(date, "date"))
-            .transpose()?;
-
-        let schedule_update = match new_date {
-            Some(new_date) => {
-                if new_date <= Utc::now() {
-                    return Err(AppError::BadRequest(
-                        "Event date must be a valid future calendar date".to_string(),
-                    ));
-                }
-                let target_id = resolve_target_schedule(&existing.schedules, dto.schedule_id)?;
-                Some((target_id, new_date))
-            }
-            None => None,
-        };
-
-        if let Some(new_venue_id) = dto
-            .venue_id
-            .filter(|candidate| *candidate != existing.venue_id)
-        {
-            let venue_exists = self.venue_client.verify_venue_exists(new_venue_id).await?;
-            if !venue_exists {
-                return Err(AppError::UnprocessableEntity(
-                    "Venue does not exist or is invalid".to_string(),
-                ));
-            }
-        }
-
-        let changes = EventUpdateChanges {
-            name,
-            artist,
-            venue_id: dto.venue_id,
-            schedule_update,
-        };
-
-        self.repo
-            .update_event(id, &changes)
+        caller: Option<&Identity>,
+    ) -> Result<EventDto, AppError> {
+        let (event, zones) = self
+            .repo
+            .find_by_id(id)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("Event with ID {} not found", id)))
+            .ok_or_else(|| Self::not_found(id))?;
+
+        let is_owner =
+            caller.is_some_and(|caller| caller.is_organizer() && caller.id == event.organizer_id);
+        if event.published_at.is_none() && !is_owner {
+            return Err(Self::not_found(id));
+        }
+        Ok(EventDto::from_models(event, zones))
+    }
+
+    /// The public list: published events whose show has not started, soonest first.
+    pub async fn list_events(
+        &self,
+        query: PublicEventsQuery,
+    ) -> Result<PaginatedEventSummaryResponse, AppError> {
+        let (page, per_page) = self.page_and_size(query.page, query.per_page);
+        let filter = PublishedFilter {
+            venue_id: query.venue_id,
+            organizer_id: query.organizer_id,
+        };
+        let found = self.repo.list_published(filter, page, per_page).await?;
+        let items = found
+            .items
+            .into_iter()
+            .map(|(event, min_price)| EventSummaryDto::from_model(event, min_price))
+            .collect();
+        Ok(PaginatedEventSummaryResponse::new(
+            items,
+            page,
+            per_page,
+            found.total_items,
+        ))
+    }
+
+    /// The caller's own events in any state, most recently updated first.
+    pub async fn list_my_events(
+        &self,
+        caller: &Identity,
+        query: MyEventsQuery,
+    ) -> Result<PaginatedMyEventSummaryResponse, AppError> {
+        if !caller.is_organizer() {
+            return Err(AppError::Forbidden(
+                "Only organizers have events".to_string(),
+            ));
+        }
+        let (page, per_page) = self.page_and_size(query.page, query.per_page);
+        let found = self
+            .repo
+            .list_by_organizer(caller.id, query.status, page, per_page)
+            .await?;
+        let items = found
+            .items
+            .into_iter()
+            .map(MyEventSummaryDto::from)
+            .collect();
+        Ok(PaginatedMyEventSummaryResponse::new(
+            items,
+            page,
+            per_page,
+            found.total_items,
+        ))
     }
 }

@@ -8,10 +8,7 @@ use eventManagement_api::{
     db,
     migration::{Migrator, MigratorTrait},
     repository::SeaOrmEventRepository,
-    service::{
-        EventService, Hs256TokenVerifier, HttpVenueClient, MockVenueClient, TokenVerifier,
-        VenueClient,
-    },
+    service::{EventService, Hs256TokenVerifier, TokenVerifier},
 };
 
 #[tokio::main]
@@ -40,22 +37,8 @@ async fn main() {
     // 4. Inicializar Repositorios y Servicios (Inyección de Dependencias)
     let repo = Arc::new(SeaOrmEventRepository::new(event_db.clone()));
 
-    let venue_client: Arc<dyn VenueClient> = if config.venue.use_mock {
-        info!("Iniciando VenueClient en modo MOCK (simulado en memoria)");
-        Arc::new(MockVenueClient::new_permissive())
-    } else {
-        info!(
-            "Iniciando HttpVenueClient conectado a {}",
-            config.venue.base_url
-        );
-        Arc::new(HttpVenueClient::with_token(
-            config.venue.base_url.clone(),
-            config.venue.token.clone(),
-            config.venue.timeout,
-        ))
-    };
-
-    let event_service = Arc::new(EventService::new(repo, venue_client, config.pagination));
+    // Venue Service is not read until zones are priced (C2); its client stays unwired.
+    let event_service = Arc::new(EventService::new(repo, config.pagination));
 
     // Auth Service tokens are verified locally with JWT_SECRET (ADR-007)
     let token_verifier: Arc<dyn TokenVerifier> =
