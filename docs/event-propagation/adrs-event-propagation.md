@@ -444,13 +444,13 @@ Three gaps found when checking the design against Axum and Postgres:
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted | 2026-11-27 | C6 - Event propagation to other services |
+| Accepted, amended 2026-11-29 | 2026-11-27 | C6 - Event propagation to other services |
 
 ### Context
 
 The outbox relay (ADR-004) sends unsent outbox rows to `events.lifecycle` in `id` order. Consumers rely on the messages of one event arriving in version order. Kafka keeps that order only within one producer. More than one instance of Event Service can be running: when it is scaled out, and for a moment during every rolling deploy. If every instance runs a relay, two relays can read the same unsent rows. Duplicates are harmless, because consumers drop repeated versions. Reordering is not: one relay can write version 5 of an event to the partition before another relay writes version 4. A consumer that follows the version rule keeps the right state, but:
 
-- With log compaction (planned for `events.lifecycle`), Kafka keeps the last message written for each key. That would be version 4, so a new consumer rebuilding from the topic gets stale state.
+- A consumer replaying the topic, for example after a restart within the retention, applies the messages in their topic order.
 - If an `EventUpdated` lands before the `EventPublished` of the same event, consumers drop the `EventPublished` as an older version, and its one-time side effect (announcing the event) never happens.
 - The contract promises consumers that each event's messages arrive in order.
 
@@ -481,6 +481,10 @@ The publish job (ADR-003) does not take this lock. Its guarded update (`publishe
 - **Assign events to instances by hashing the event id.** Rejected: each instance would need to know how many instances are running, which a rolling deploy changes.
 - **Leader election outside the database (Kubernetes lease, ZooKeeper).** Rejected: it adds infrastructure that Postgres already covers.
 - **Run the relay as a separate single-replica deployment.** Rejected: nothing would enforce the single replica, and a deploy briefly runs two anyway.
+
+### Amendment - 2026-11-29
+
+The first version argued from log compaction, which was planned for `events.lifecycle`. The topic now lives on the shared platform broker with Kafka's default retention and no compaction (see the contract's [Kafka topic](contract-event-service.md#kafka-topic-eventslifecycle) section). Ordering still matters for the reasons above, so the decision is unchanged.
 
 ## ADR-010 - Malformed requests get a JSON 400 and times are parsed in the service
 
