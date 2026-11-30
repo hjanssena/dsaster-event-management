@@ -1,8 +1,9 @@
 pub mod event_repo;
-pub mod partner_repo;
+pub mod propagation_repo;
 
-pub use event_repo::{EventRepository, MockEventRepository, SeaOrmEventRepository};
-pub use partner_repo::{
-    DEV_ORGANIZER_ID, DEV_VENUE_OWNER_ID, MockPartnerRepository, PartnerRepository,
-    SeaOrmPartnerRepository,
+pub use event_repo::{
+    CreateOutcome, Decide, Decision, EditOutcome, EventRepository, EventUpdate, IdempotencyRecord,
+    NewEvent, Page, PublishedFilter, SeaOrmEventRepository, VenueWrites, ZoneInsert, ZoneSummary,
+    ZoneUpdate,
 };
+pub use propagation_repo::{PropagationRepository, RELAY_LOCK_ID, RelayRun};

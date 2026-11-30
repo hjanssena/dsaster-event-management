@@ -22,18 +22,28 @@ The local development defaults in `.env.example` include:
 ```env
 SERVER_ADDR=0.0.0.0:3000
 DATABASE_URL=postgres://usuario:password@localhost:5432/event_store
-MOCK_AUTH=true
-MOCK_VENUE_SERVICE=true
 VENUE_SERVICE_URL=http://localhost:3001
+JWT_SECRET=local-dev-only-not-a-real-secret
 ```
+`JWT_SECRET` is required: the service refuses to start without it. In shared environments it must be the secret Auth Service signs tokens with.
+
+Saving an event's venue (`PUT /api/v1/events/{id}/venue`) reads the venue's seat map from Venue Service at `VENUE_SERVICE_URL`, forwarding your token, so it needs a running Venue Service that shares `JWT_SECRET`. There is no mock; without one, that endpoint answers `503` and every other endpoint works.
+
+Organizer endpoints need an Auth Service token; there are no mock tokens. Locally, print one signed with your `JWT_SECRET`:
+```bash
+cargo run --bin dev_token                         # organizer 11111111-1111-1111-1111-111111111111, valid 8 h
+cargo run --bin dev_token -- --sub <uuid>         # another organizer
+cargo run --bin dev_token -- --role VENUE_OWNER   # a non-organizer, gets 403
+```
+Send it as `Authorization: Bearer <token>`, or paste it into **Authorize** in Swagger UI.
 See [.env.example](.env.example) and [ADR-006 / ADR-007 / ADR-008](docs/event-propagation/adrs-event-propagation.md) for all environment variables (including upcoming Event Propagation, Kafka, JWT, and resiliency settings).
 
-### 3. Start the Database
-Spin up the PostgreSQL database container.
+### 3. Start the Database and Kafka
+Spin up PostgreSQL and a single-node Kafka (the outbox relay sends `events.lifecycle` there; the service still runs without it and keeps messages in the outbox).
 
 **If using Docker:**
 ```bash
-docker compose up -d event-db
+docker compose up -d event-db kafka
 ```
 
 **If using Podman** (and experiencing `pasta` rootless networking errors), use this direct command:
@@ -53,7 +63,9 @@ If running dockerized:
 ```bash
 docker compose up -d
 ```
-*(The service automatically runs SeaORM migrations and seeds two development partners—`dev_organizer` and `dev_venue_owner`—on startup).*
+*(The service runs its SeaORM migrations on startup, then starts the publish job and the outbox relay in the background.)*
+
+To run the tests, set `TEST_DATABASE_URL` and `TEST_KAFKA_BROKERS=localhost:9092` (see `.env.example`), then `cargo test`.
 
 ### 5. Verify the API
 - **Health Check:** `curl http://localhost:3000/health`
@@ -67,7 +79,7 @@ docker compose up -d
 - **API Brief (for Fan/Organizer Frontends, Booking & Search teams):** [docs/event-propagation/contract-brief.md](docs/event-propagation/contract-brief.md)
 - **Target Service Contract (HTTP & Kafka `events.lifecycle`):** [docs/event-propagation/contract-event-service.md](docs/event-propagation/contract-event-service.md)
 - **Capabilities & Design (C1–C6):** [docs/event-propagation/capabilities-and-design-event-propagation.md](docs/event-propagation/capabilities-and-design-event-propagation.md)
-- **Architecture Decision Records (ADR-001 to ADR-008):** [docs/event-propagation/adrs-event-propagation.md](docs/event-propagation/adrs-event-propagation.md)
+- **Architecture Decision Records (ADR-001 to ADR-011):** [docs/event-propagation/adrs-event-propagation.md](docs/event-propagation/adrs-event-propagation.md)
 - **System Architecture, Data Model & Component Diagram:** [docs/architecture/architecture.md](docs/architecture/architecture.md), [docs/architecture/data-model.md](docs/architecture/data-model.md), [docs/component_diagram.md](docs/component_diagram.md)
 - **Local Development & Branching Process (Spanish):** [docs/process/development.md](docs/process/development.md), [docs/process/branching.md](docs/process/branching.md)
 

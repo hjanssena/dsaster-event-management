@@ -1,20 +1,16 @@
-use axum::{Router, routing::get};
-use sea_orm::Database;
 use std::sync::Arc;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tracing::{Level, info};
+use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
 
 use eventManagement_api::{
     AppState, api,
     config::AppConfig,
+    db,
     migration::{Migrator, MigratorTrait},
-    openapi,
-    repository::{
-        MockPartnerRepository, PartnerRepository, SeaOrmEventRepository, SeaOrmPartnerRepository,
-    },
+    repository::{PropagationRepository, SeaOrmEventRepository},
     service::{
-        AuthService, EventService, HttpVenueClient, MockTokenVerifier, MockVenueClient, VenueClient,
+        EventService, Hs256TokenVerifier, HttpVenueClient, TokenVerifier, VenueClient,
+        event_publisher::KafkaPublisher, outbox_relay, publish_job, resilience::Resilience,
     },
 };
 
@@ -30,7 +26,7 @@ async fn main() {
     let config = AppConfig::from_env();
 
     info!("Conectando a la base de datos principal...");
-    let event_db = Database::connect(&config.database_url)
+    let event_db = db::connect(&config.database_url, &config.db)
         .await
         .expect("Error al conectar con la base de datos principal");
 
@@ -44,54 +40,57 @@ async fn main() {
     // 4. Inicializar Repositorios y Servicios (Inyección de Dependencias)
     let repo = Arc::new(SeaOrmEventRepository::new(event_db.clone()));
 
-    let venue_client: Arc<dyn VenueClient> = if config.mock_venue_service {
-        info!("Iniciando VenueClient en modo MOCK (simulado en memoria)");
-        Arc::new(MockVenueClient::new_permissive())
-    } else {
-        info!(
-            "Iniciando HttpVenueClient conectado a {}",
-            config.venue_service_url
-        );
-        Arc::new(HttpVenueClient::new(config.venue_service_url.clone()))
-    };
-
-    let event_service = Arc::new(EventService::new(repo, venue_client));
-
-    // Partners: en modo MOCK se precargan un organizador y un venue owner de desarrollo
-    let partner_repo: Arc<dyn PartnerRepository> = if config.mock_auth {
-        info!("Iniciando PartnerRepository en modo MOCK (partners de desarrollo en memoria)");
-        Arc::new(MockPartnerRepository::with_dev_partners())
-    } else {
-        Arc::new(SeaOrmPartnerRepository::new(event_db.clone()))
-    };
-
-    // Único verificador disponible hasta que el servicio de autenticación defina el JWT
-    info!("Iniciando TokenVerifier en modo MOCK (tokens `mock:<uuid>`)");
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(MockTokenVerifier::new()),
-        partner_repo,
+    // Venue Service, behind retries and a circuit breaker (ADR-008)
+    let venue_client: Arc<dyn VenueClient> = Arc::new(HttpVenueClient::new(
+        config.venue.base_url.clone(),
+        config.venue.timeout,
+        Resilience::new(
+            "venue-service",
+            config.retry.clone(),
+            config.breaker.clone(),
+        ),
     ));
+    let event_service = Arc::new(EventService::new(
+        repo,
+        config.pagination,
+        config.publish_job.visibility_lead_days,
+        config.idempotency.key_ttl,
+        venue_client,
+    ));
+
+    // Auth Service tokens are verified locally with JWT_SECRET (ADR-007)
+    let token_verifier: Arc<dyn TokenVerifier> =
+        Arc::new(Hs256TokenVerifier::new(&config.auth.jwt_secret));
 
     let state = AppState {
         db: event_db,
         event_service,
-        auth_service,
+        token_verifier,
         ticket_db: None,
         search_db: None,
     };
 
-    // 4. Configurar CORS
-    let cors = CorsLayer::permissive();
+    // Background propagation (C6): the publish job (ADR-003)
+    publish_job::spawn(
+        PropagationRepository::new(state.db.clone()),
+        config.publish_job.clone(),
+        config.idempotency.clone(),
+    );
+    // ...and the outbox relay to Kafka (ADR-009). Creating the producer does not
+    // contact Kafka; messages wait in the outbox while it is down.
+    match KafkaPublisher::new(&config.kafka) {
+        Ok(publisher) => {
+            outbox_relay::spawn(
+                PropagationRepository::new(state.db.clone()),
+                Arc::new(publisher),
+                config.outbox.clone(),
+            );
+        }
+        Err(err) => error!("Outbox relay not started: {err}"),
+    }
 
-    // 5. Configurar el Router de Axum
-    let app = Router::new()
-        .merge(openapi::swagger_ui())
-        .route("/health", get(api::health_api::health_check))
-        .nest("/api/v1/events", api::event_api::routes())
-        .nest("/events", api::event_api::routes()) // Alias compatible
-        .layer(TraceLayer::new_for_http()) // Middleware para logs HTTP
-        .layer(cors) // Middleware para CORS
-        .with_state(state);
+    // 5. Router with the request guard, tracing and CORS (shared with the tests)
+    let app = api::build_router(state, &config.http);
 
     info!("EventAPI escuchando peticiones en {}", config.server_addr);
     let listener = tokio::net::TcpListener::bind(&config.server_addr)

@@ -6,11 +6,11 @@ default-run = "eventManagement_api"
 
 [dependencies]
 # Framework web y asincronía
-axum = "0.7"
+axum = { version = "0.7", features = ["macros"] }
 tokio = { version = "1.1", features = ["full"] }
 
 # ORM (Ajusta "sqlx-postgres" a "sqlx-mysql" si una bd es mysql)
-sea-orm = { version = "1.0", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono", "with-rust_decimal"] }
+sea-orm = { version = "1.0", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono", "postgres-array"] }
 sea-orm-migration = { version = "1.0", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
 
 # Serialización y utilidades
@@ -22,10 +22,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 thiserror = "1.0"
-utoipa = { version = "4", features = ["axum_extras", "yaml", "chrono", "uuid", "decimal"] }
+utoipa = { version = "4", features = ["axum_extras", "yaml", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "6", features = ["axum", "debug-embed"] }
 uuid = { version = "1.26.1", features = ["v4", "serde"] }
 chrono = { version = "0.4.45", features = ["serde"] }
-rust_decimal = { version = "1.43.0", features = ["serde"] }
 async-trait = "0.1"
 reqwest = { version = "0.12", features = ["json"] }
+# HS256 JWT verification and signing (ADR-007)
+jsonwebtoken = "9.3"
+# SHA-256 of create requests for Idempotency-Key (data model §4); already built by sqlx
+sha2 = "0.10"
+# Full jitter for retries of outgoing calls (ADR-008); already built by sqlx
+rand = "0.8"
+# Idempotent Kafka producer for the outbox relay (ADR-008); vendored librdkafka, needs cmake and a C++ compiler
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "libz", "tokio"] }

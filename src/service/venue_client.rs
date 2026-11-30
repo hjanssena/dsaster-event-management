@@ -1,119 +1,192 @@
-use async_trait::async_trait;
-use std::collections::HashSet;
-use std::sync::Arc;
+//! Venue Service client (C2; contract, "Venue Service"). Reads a venue and its
+//! latest seat map with the organizer's own bearer token, through `Resilience`
+//! (ADR-008). Every failure is a `422` the organizer can fix, or a `503`; never `500`.
+
 use std::time::Duration;
-use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+
+use async_trait::async_trait;
+use reqwest::{StatusCode, header::RETRY_AFTER};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::core::error::AppError;
+use crate::service::resilience::{Outcome, Resilience};
 
-/// Trait para la comunicación con el microservicio VenueManagement
+/// A zone of a seat map.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MapZone {
+    /// Zone id in the map (`^[A-Za-z0-9_-]{1,64}$`), stable across map versions.
+    pub id: String,
+    pub name: String,
+}
+
+/// The zones of one seat map version. Seats are not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatMap {
+    pub version: i32,
+    pub zones: Vec<MapZone>,
+}
+
 #[async_trait]
 pub trait VenueClient: Send + Sync {
-    /// Verifica si un recinto existe y está activo para hospedar eventos
-    async fn verify_venue_exists(&self, venue_id: Uuid) -> Result<bool, AppError>;
+    /// The venue's latest seat map, read with the organizer's `token`. An unknown
+    /// venue or a venue without a map is `422`; Venue Service unable to answer is `503`.
+    async fn latest_map(&self, venue_id: Uuid, token: &str) -> Result<SeatMap, AppError>;
 }
 
-/// Implementación simulada en memoria mientras el equipo de Venue construye su servicio
-#[derive(Clone, Default)]
-pub struct MockVenueClient {
-    /// Conjunto de recintos conocidos (None significa modo permisivo para aceptar cualquier UUID)
-    allowed_venues: Option<Arc<RwLock<HashSet<Uuid>>>>,
+#[derive(Deserialize)]
+struct VenueResponse {
+    #[serde(rename = "latestMapVersion")]
+    latest_map_version: i32,
 }
 
-impl MockVenueClient {
-    /// Crea un mock permisivo que valida cualquier UUID no nulo (ideal para desarrollo y tests generales)
-    pub fn new_permissive() -> Self {
-        Self {
-            allowed_venues: None,
-        }
-    }
-
-    /// Crea un mock estricto con un conjunto definido de recintos
-    pub fn new_with_venues(venues: HashSet<Uuid>) -> Self {
-        Self {
-            allowed_venues: Some(Arc::new(RwLock::new(venues))),
-        }
-    }
-
-    /// Agrega un recinto a la lista de recintos permitidos
-    pub async fn add_venue(&self, venue_id: Uuid) {
-        if let Some(ref lock) = self.allowed_venues {
-            let mut set = lock.write().await;
-            set.insert(venue_id);
-        }
-    }
+/// Only what Event Service needs; `stage`, `seats` and outlines are skipped.
+#[derive(Deserialize)]
+struct MapResponse {
+    version: i32,
+    zones: Vec<MapZone>,
 }
 
-#[async_trait]
-impl VenueClient for MockVenueClient {
-    async fn verify_venue_exists(&self, venue_id: Uuid) -> Result<bool, AppError> {
-        info!("(MOCK) Verificando existencia de recinto: {}", venue_id);
-
-        if venue_id.is_nil() {
-            return Ok(false);
-        }
-
-        if let Some(ref lock) = self.allowed_venues {
-            let set = lock.read().await;
-            Ok(set.contains(&venue_id))
-        } else {
-            // Modo permisivo: cualquier UUID válido se considera existente
-            Ok(true)
-        }
-    }
-}
-
-/// Comunicacion por HTTP con la VenueAPI
+/// Calls Venue Service over HTTP.
 pub struct HttpVenueClient {
     base_url: String,
+    /// `VENUE_SERVICE_TIMEOUT_MS`: the limit for one attempt.
+    timeout: Duration,
     client: reqwest::Client,
+    resilience: Resilience,
+}
+
+fn no_seat_map_message(venue_id: Uuid) -> String {
+    format!("Venue {venue_id} has no seat map yet, so it cannot host events")
+}
+
+fn no_seat_map(venue_id: Uuid) -> AppError {
+    AppError::UnprocessableEntity(no_seat_map_message(venue_id))
+}
+
+fn unavailable() -> AppError {
+    AppError::service_unavailable("Venue Service is unavailable, try again later")
+}
+
+/// `Retry-After` in whole seconds, when Venue Service sent one.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 impl HttpVenueClient {
-    pub fn new(base_url: String) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
+    /// `timeout` is `VENUE_SERVICE_TIMEOUT_MS`, per attempt (ADR-008).
+    pub fn new(base_url: String, timeout: Duration, resilience: Resilience) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            timeout,
+            client: reqwest::Client::new(),
+            resilience,
+        }
+    }
 
-        Self { base_url, client }
+    /// One `GET` through the retries and the breaker. A `404` is a `422` with the
+    /// message `not_found`.
+    async fn get<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        token: &str,
+        not_found: &str,
+    ) -> Result<T, AppError> {
+        self.resilience
+            .call(self.timeout, |timeout| {
+                let request = self.client.get(url).bearer_auth(token).timeout(timeout);
+                async move {
+                    let response = match request.send().await {
+                        Ok(response) => response,
+                        Err(err) => {
+                            warn!("Venue Service request failed: {err}");
+                            return Outcome::Transient { retry_after: None };
+                        }
+                    };
+                    let status = response.status();
+                    match status {
+                        StatusCode::OK => match response.json::<T>().await {
+                            Ok(body) => Outcome::Success(body),
+                            Err(err) if err.is_timeout() => {
+                                Outcome::Transient { retry_after: None }
+                            }
+                            Err(err) => {
+                                error!("Venue Service sent an unreadable body: {err}");
+                                Outcome::Failure(unavailable())
+                            }
+                        },
+                        StatusCode::NOT_FOUND => {
+                            Outcome::Rejected(AppError::UnprocessableEntity(not_found.to_string()))
+                        }
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                            // Event Service already verified this token with the same
+                            // secret: the two services disagree (ADR-008).
+                            error!(
+                                "Venue Service rejected a verified organizer token ({status}); \
+                                 check JWT_SECRET and role names"
+                            );
+                            Outcome::Rejected(unavailable())
+                        }
+                        StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT => Outcome::Transient {
+                            retry_after: retry_after(&response),
+                        },
+                        status if status.is_server_error() => {
+                            warn!("Venue Service answered {status}");
+                            Outcome::Failure(unavailable())
+                        }
+                        status => {
+                            error!("Venue Service answered {status} to {url}");
+                            Outcome::Rejected(unavailable())
+                        }
+                    }
+                }
+            })
+            .await
     }
 }
 
 #[async_trait]
 impl VenueClient for HttpVenueClient {
-    async fn verify_venue_exists(&self, venue_id: Uuid) -> Result<bool, AppError> {
-        let url = format!(
-            "{}/api/v1/venues/{}",
-            self.base_url.trim_end_matches('/'),
-            venue_id
-        );
-        info!(
-            "Consultando existencia de recinto en Venue Service: {}",
-            url
-        );
-
-        match self.client.get(&url).send().await {
-            Ok(response) => {
-                if response.status().is_success() {
-                    Ok(true)
-                } else if response.status() == reqwest::StatusCode::NOT_FOUND {
-                    info!("Recinto {} no encontrado en Venue Service (404)", venue_id);
-                    Ok(false)
-                } else {
-                    warn!("Venue Service respondió con status: {}", response.status());
-                    Ok(false)
-                }
-            }
-            Err(err) => {
-                error!("Error de conexión al consultar Venue Service: {:?}", err);
-                Err(AppError::InternalServerError(format!(
-                    "Failed to communicate with Venue Service: {}",
-                    err
-                )))
-            }
+    async fn latest_map(&self, venue_id: Uuid, token: &str) -> Result<SeatMap, AppError> {
+        let venue: VenueResponse = self
+            .get(
+                &format!("{}/venues/{venue_id}", self.base_url),
+                token,
+                &format!("Venue {venue_id} does not exist"),
+            )
+            .await?;
+        if venue.latest_map_version < 1 {
+            return Err(no_seat_map(venue_id));
         }
+
+        // The version just read, not "latest", so both reads agree even if the
+        // owner saves a new map in between.
+        let map: MapResponse = self
+            .get(
+                &format!(
+                    "{}/venues/{venue_id}/map?version={}",
+                    self.base_url, venue.latest_map_version
+                ),
+                token,
+                &no_seat_map_message(venue_id),
+            )
+            .await?;
+        Ok(SeatMap {
+            version: map.version,
+            zones: map.zones,
+        })
     }
 }

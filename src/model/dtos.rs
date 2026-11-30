@@ -1,232 +1,500 @@
+//! Request and response payloads, following the service contract
+//! (docs/event-propagation/contract-event-service.md).
+
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use crate::model::event::{self, EventStatus};
+use crate::model::event_pricing_tier;
+
+/// The only currency (ADR-005).
+pub const CURRENCY_USD: &str = "USD";
+
+// --- Request time ---
+
+/// A time sent by a client, kept as the raw string until the service parses it
+/// with `service::request_time::parse_request_time` (ADR-010). Fields of this type
+/// carry `#[schema(value_type = String, format = DateTime)]` for OpenAPI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct RequestTime(pub String);
+
+impl From<DateTime<Utc>> for RequestTime {
+    fn from(time: DateTime<Utc>) -> Self {
+        RequestTime(time.to_rfc3339())
+    }
+}
+
+// --- Request DTOs ---
+
+/// A field of a `PATCH` body: left out, sent as `null`, or sent with a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Patch<T> {
+    /// Not in the body: the field stays as it is.
+    #[default]
+    Absent,
+    /// `null`: the field is cleared.
+    Null,
+    /// A new value.
+    Value(T),
+}
+
+impl<T> Patch<T> {
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Patch::Absent)
+    }
+}
+
+/// Used with `#[serde(default)]`: a missing field stays `Absent`, so this only
+/// sees fields that are present, and `null` becomes `Null`.
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(|value| match value {
+            Some(value) => Patch::Value(value),
+            None => Patch::Null,
+        })
+    }
+}
+
+/// Body of `POST /api/v1/events`. Only `name` is required; it is checked by the
+/// service so a missing name gets `422`. Any other field gets `400`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEventRequest {
+    /// Event name, 1–200 characters. Required.
+    #[schema(example = "Summer Night")]
+    pub name: Option<String>,
+    /// Headliner, 1–200 characters. Required to schedule.
+    pub artist: Option<String>,
+    /// Tour name, 1–200 characters.
+    pub tour: Option<String>,
+    /// Opening acts in billing order: at most 20, each 1–200 characters.
+    pub support_acts: Option<Vec<String>>,
+    /// When the show starts: RFC 3339 with an offset. Required to schedule.
+    #[schema(value_type = Option<String>, format = DateTime, example = "2099-07-15T20:00:00-06:00")]
+    pub event_starts_at: Option<RequestTime>,
+    /// When doors open: RFC 3339 with an offset, not later than `event_starts_at`.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub doors_open_at: Option<RequestTime>,
+    /// Free text, at most 5,000 characters.
+    pub description: Option<String>,
+    /// Absolute `https://` URL, at most 2,048 characters.
+    pub poster_url: Option<String>,
+}
+
+/// Body of `PATCH /api/v1/events/{id}`. Fields left out stay as they are; `null`
+/// clears an optional field. Any other field, including server-owned ones, gets `400`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchEventRequest {
+    /// Event name, 1–200 characters. Cannot be cleared.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub name: Patch<String>,
+    /// Headliner, 1–200 characters. Cannot be cleared on a `Scheduled` event.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub artist: Patch<String>,
+    /// Tour name, 1–200 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub tour: Patch<String>,
+    /// Opening acts in billing order: at most 20, each 1–200 characters. `null` clears them.
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub support_acts: Patch<Vec<String>>,
+    /// When the show starts: RFC 3339 with an offset. Cannot be cleared on a `Scheduled` event.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub event_starts_at: Patch<RequestTime>,
+    /// When doors open: RFC 3339 with an offset.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub doors_open_at: Patch<RequestTime>,
+    /// Free text, at most 5,000 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub description: Patch<String>,
+    /// Absolute `https://` URL, at most 2,048 characters.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub poster_url: Patch<String>,
+}
+
+/// Body of `PUT /api/v1/events/{id}/sales-window`. Both times are required.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SalesWindowRequest {
+    /// When sales open: RFC 3339 with an offset, later than now.
+    #[schema(value_type = String, format = DateTime, example = "2099-07-01T10:00:00-06:00")]
+    pub starts_at: RequestTime,
+    /// When sales close: RFC 3339 with an offset, after `starts_at` and not after the show starts.
+    #[schema(value_type = String, format = DateTime, example = "2099-07-15T18:00:00-06:00")]
+    pub ends_at: RequestTime,
+}
+
+/// A zone price in `PUT /api/v1/events/{id}/venue`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZonePriceRequest {
+    /// Zone id in the venue's latest seat map.
+    #[schema(example = "z-floor")]
+    pub venue_zone_id: String,
+    /// Thousandths of a US dollar (`65000` = $65.00), greater than 0.
+    #[schema(example = 65000)]
+    pub price: i64,
+}
+
+/// Body of `PUT /api/v1/events/{id}/venue`. Zone names come from the seat map and
+/// cannot be sent.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetVenueRequest {
+    /// Venue in Venue Service.
+    pub venue_id: Uuid,
+    /// Prices for some or all zones. A zone left out keeps its price on the same
+    /// venue, or has none on a new venue. A zone listed twice takes its last price.
+    pub zones: Vec<ZonePriceRequest>,
+}
+
 // --- Query DTOs ---
 
-#[derive(Debug, Clone, Deserialize, IntoParams)]
-pub struct EventPaginationQueryDto {
+/// Query of the public list. A `status` parameter is ignored: the public list
+/// shows published events only (ADR-007).
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+// Declared explicitly: utoipa cannot infer the location through `ApiQuery` (ADR-010).
+#[into_params(parameter_in = Query)]
+pub struct PublicEventsQuery {
     /// Page number, starting at 1. Defaults to 1; a value of 0 is treated as 1.
     pub page: Option<u64>,
-    /// Events per page. Defaults to 10; values are clamped to the range 1 to 100.
+    /// Events per page. Defaults to `EVENTS_PAGE_SIZE_DEFAULT` (10); clamped to 1 through `EVENTS_PAGE_SIZE_MAX` (100).
     pub per_page: Option<u64>,
-    /// Filter by exact event status, such as Scheduled, Draft, On Sale, Sold Out, Completed, or Cancelled.
-    pub status: Option<String>,
-    /// Return only events hosted at this venue UUID.
+    /// Only events at this venue.
     pub venue_id: Option<Uuid>,
-    /// Return only events owned by this organizer UUID.
+    /// Only events by this organizer.
     pub organizer_id: Option<Uuid>,
-    /// Return only the event with this UUID, still inside a paginated response.
-    pub id: Option<Uuid>,
 }
 
-// --- Request DTOs (Para recibir datos del cliente) ---
-
-/// Request payload para la creación y registro de eventos
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateEventRequestDto {
-    /// Required event name. Must contain at least one non-whitespace character.
-    pub name: String,
-    /// Required performing artist or group. Must contain at least one non-whitespace character.
-    pub artist: String,
-    /// Required event start date and time. Use RFC 3339 with a timezone, such as 2099-07-15T20:00:00Z. Must be in the future when submitted.
-    pub date: DateTime<Utc>,
-    /// Required UUID of the hosting venue. The JSON key venueId is also accepted. The default mock venue service accepts any nonzero UUID; the real venue service must confirm the venue exists.
-    #[serde(alias = "venueId")]
-    pub venue_id: Uuid,
-    /// Optional event description. Omit or send null when not needed.
-    pub description: Option<String>,
-    /// Optional admission age policy, such as All ages or 18+. Defaults to All ages when omitted or null.
-    pub age_policy: Option<String>,
-    /// Optional event category, such as Concert or Festival. Defaults to Concert when omitted or null.
-    pub event_type: Option<String>,
-    /// Optional attendance terms and conditions. Omit or send null when not needed.
-    pub terms: Option<String>,
+/// Query of the organizer's own list.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct MyEventsQuery {
+    /// Page number, starting at 1. Defaults to 1; a value of 0 is treated as 1.
+    pub page: Option<u64>,
+    /// Events per page. Defaults to `EVENTS_PAGE_SIZE_DEFAULT` (10); clamped to 1 through `EVENTS_PAGE_SIZE_MAX` (100).
+    pub per_page: Option<u64>,
+    /// Only events in this status: `Draft` or `Scheduled`. Any other value gets 400.
+    pub status: Option<EventStatus>,
 }
 
-/// Confirmación retornada tras la creación exitosa de un evento (HTTP 201)
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventConfirmationDto {
-    /// UUID assigned to the new event. Use it to fetch the event detail.
-    pub id: Uuid,
-    /// Confirmation message describing the result of the request.
-    pub message: String,
-    /// Display name of the event.
-    pub name: String,
-    /// Performing artist or group supplied in the creation request.
-    pub artist: String,
-    /// Start time of the initial event schedule, normalized to UTC.
-    pub date: DateTime<Utc>,
-    /// UUID of the venue hosting the event.
-    pub venue_id: Uuid,
-    /// Initial status assigned by the server: Scheduled.
-    pub status: String,
-    /// UTC timestamp when the record was created, in RFC 3339 format.
-    pub created_at: DateTime<Utc>,
-}
+// --- Response DTOs ---
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateEventDto {
-    /// UUID of the organizer who owns the event. Event creation derives this value from the authenticated partner.
-    pub organizer_id: Uuid,
-    /// UUID of the venue hosting the event.
-    pub venue_id: Uuid,
-    /// Display name of the event.
-    pub name: String,
-    /// Optional description. Null when no description is recorded.
-    pub description: Option<String>,
-    /// Event category, such as Concert.
-    pub event_type: String,
-    /// Admission age policy, such as All ages or 18+.
-    pub age_policy: String,
-    /// Current event status. New events start as Scheduled.
-    pub status: String,
-    /// Optional terms and conditions for attending the event. Null when none are recorded.
-    pub terms: Option<String>,
-    /// Name of the performing artist or group. Null when no artist is recorded.
-    pub artist: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateEventPricingTierDto {
-    /// Pricing category name, such as General, VIP, or Balcony.
-    pub name: String,
-    /// Optional description. Null when no description is recorded.
-    pub description: Option<String>,
-    /// Ticket price for this tier as a decimal amount in the specified currency.
-    pub price: Decimal,
-    /// Currency code for the price, such as USD or MXN.
-    pub currency: String,
-}
-
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct UpdateEventStatusDto {
-    /// Current event status. New events start as Scheduled.
-    pub status: String,
-}
-
-// --- Response DTOs para Relaciones Hijas ---
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventScheduleDto {
-    /// UUID identifying this performance schedule.
-    pub id: Uuid,
-    /// When the event performance starts, in RFC 3339 format.
+/// When tickets are on sale. Both times are UTC.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct SalesWindowDto {
+    /// When sales open. Edits are locked from this moment once the event is scheduled (C5).
     pub starts_at: DateTime<Utc>,
-    /// Optional end date and time in RFC 3339 format. Null when no end time is recorded.
-    pub ends_at: Option<DateTime<Utc>>,
+    /// When sales close.
+    pub ends_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventPricingTierDto {
-    /// UUID identifying this ticket pricing tier.
-    pub id: Uuid,
-    /// Pricing category name, such as General, VIP, or Balcony.
+impl SalesWindowDto {
+    /// The window when both times are set. The database stores them as a pair.
+    pub fn from_times(
+        starts_at: Option<DateTime<Utc>>,
+        ends_at: Option<DateTime<Utc>>,
+    ) -> Option<Self> {
+        Some(SalesWindowDto {
+            starts_at: starts_at?,
+            ends_at: ends_at?,
+        })
+    }
+}
+
+/// A priced zone of the event's venue seat map.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ZoneDto {
+    /// Zone id in the seat map (`^[A-Za-z0-9_-]{1,64}$`, not a UUID).
+    #[schema(example = "z-pit")]
+    pub venue_zone_id: String,
+    /// Zone name copied from Venue Service when the venue was saved.
     pub name: String,
-    /// Optional description of this ticket category. Null when none is recorded.
-    pub description: Option<String>,
-    /// Ticket price for this tier as a decimal amount in the specified currency.
-    pub price: Decimal,
-    /// Currency code for the price, such as USD or MXN.
-    pub currency: String,
+    /// Thousandths of a US dollar (`65000` = $65.00), greater than 0. Null only on a draft.
+    #[schema(example = 65000)]
+    pub price: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventSaleDto {
-    /// UUID identifying this ticket sale window.
-    pub id: Uuid,
-    /// When ticket sales open, in RFC 3339 format.
-    pub starts_at: DateTime<Utc>,
-    /// Optional time when ticket sales close. Null when no closing time is recorded.
-    pub ends_at: Option<DateTime<Utc>>,
+impl From<event_pricing_tier::Model> for ZoneDto {
+    fn from(zone: event_pricing_tier::Model) -> Self {
+        ZoneDto {
+            venue_zone_id: zone.venue_zone_id,
+            name: zone.name,
+            price: zone.price,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventMediaDto {
-    /// UUID identifying this media resource.
+/// The event object, as returned by `GET /api/v1/events/{id}` and carried in Kafka messages.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct EventDto {
+    /// Event id.
     pub id: Uuid,
-    /// Type of media, such as poster.
-    pub media_type: String,
-    /// URL of the media resource, such as a poster image.
-    pub url: String,
-}
-
-// --- Response DTOs Principales ---
-
-/// Detalle completo de un evento con todas sus colecciones anidadas
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventResponseDto {
-    /// Unique UUID identifying this record.
-    pub id: Uuid,
-    /// UUID of the organizer who owns the event. Event creation derives this value from the authenticated partner.
+    /// Starts at 1 and increases by 1 with every change (ADR-004).
+    pub version: i32,
+    /// `Draft` or `Scheduled`.
+    pub status: EventStatus,
+    /// Organizer that owns the event, taken from the token at creation.
     pub organizer_id: Uuid,
-    /// UUID of the venue hosting the event.
-    pub venue_id: Uuid,
-    /// Display name of the event.
+    /// Event name.
     pub name: String,
-    /// Optional description. Null when no description is recorded.
-    pub description: Option<String>,
-    /// Event category, such as Concert.
-    pub event_type: String,
-    /// Admission age policy, such as All ages or 18+.
-    pub age_policy: String,
-    /// Current event status. New events start as Scheduled.
-    pub status: String,
-    /// Optional terms and conditions for attending the event. Null when none are recorded.
-    pub terms: Option<String>,
-    /// Name of the performing artist or group. Null when no artist is recorded.
+    /// Headliner. Null only on a draft.
     pub artist: Option<String>,
-    /// Event performance schedules. An empty array means no schedules are recorded.
-    pub schedules: Vec<EventScheduleDto>,
-    /// Ticket pricing categories for this event. An empty array means no pricing tiers are recorded.
-    pub pricing_tiers: Vec<EventPricingTierDto>,
-    /// Ticket sale windows, separate from performance schedules. An empty array means no sale windows are recorded.
-    pub sales: Vec<EventSaleDto>,
-    /// Media resources associated with this event. An empty array means no media are recorded.
-    pub media: Vec<EventMediaDto>,
-    /// UTC timestamp when the record was created, in RFC 3339 format.
+    /// Tour name.
+    pub tour: Option<String>,
+    /// Opening acts in billing order. Empty when none.
+    pub support_acts: Vec<String>,
+    /// When the show starts (UTC). Null only on a draft.
+    pub event_starts_at: Option<DateTime<Utc>>,
+    /// When doors open (UTC). Not later than `event_starts_at`.
+    pub doors_open_at: Option<DateTime<Utc>>,
+    /// Free text.
+    pub description: Option<String>,
+    /// Poster image URL.
+    pub poster_url: Option<String>,
+    /// Venue in Venue Service. Null only on a draft.
+    pub venue_id: Option<Uuid>,
+    /// Version of the venue's seat map the zones were taken from. Null only on a draft.
+    pub venue_map_version: Option<i32>,
+    /// Always `USD`.
+    #[schema(example = "USD")]
+    pub currency: String,
+    /// One per zone of that map version.
+    pub zones: Vec<ZoneDto>,
+    /// Null only on a draft.
+    pub sales_window: Option<SalesWindowDto>,
+    /// When the event became public (UTC). Null until published.
+    pub published_at: Option<DateTime<Utc>>,
+    /// When the record was created (UTC).
     pub created_at: DateTime<Utc>,
-    /// UTC timestamp when the record was last updated, in RFC 3339 format.
+    /// When the record was last changed (UTC).
     pub updated_at: DateTime<Utc>,
 }
 
-/// Proyección ligera y optimizada para listados paginados
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-pub struct EventSummaryDto {
-    /// Unique UUID identifying this record.
-    pub id: Uuid,
-    /// UUID of the organizer who owns the event. Event creation derives this value from the authenticated partner.
-    pub organizer_id: Uuid,
-    /// UUID of the venue hosting the event.
-    pub venue_id: Uuid,
-    /// Display name of the event.
-    pub name: String,
-    /// Event category, such as Concert.
-    pub event_type: String,
-    /// Current event status. New events start as Scheduled.
-    pub status: String,
-    /// Name of the performing artist or group. Null when no artist is recorded.
-    pub artist: Option<String>,
-    /// Event performance schedules. An empty array means no schedules are recorded.
-    pub schedules: Vec<EventScheduleDto>,
-    /// Lowest price among the event pricing tiers. Null when there are no pricing tiers; currency is available in the event detail.
-    pub min_price: Option<Decimal>,
+impl EventDto {
+    /// The event object from an event and its active zones.
+    pub fn from_models(event: event::Model, zones: Vec<event_pricing_tier::Model>) -> Self {
+        EventDto {
+            id: event.id,
+            version: event.version,
+            status: event.status,
+            organizer_id: event.organizer_id,
+            name: event.name,
+            artist: event.artist,
+            tour: event.tour,
+            support_acts: event.support_acts,
+            event_starts_at: event.event_starts_at,
+            doors_open_at: event.doors_open_at,
+            description: event.description,
+            poster_url: event.poster_url,
+            venue_id: event.venue_id,
+            venue_map_version: event.venue_map_version,
+            currency: CURRENCY_USD.to_string(),
+            zones: zones.into_iter().map(ZoneDto::from).collect(),
+            sales_window: SalesWindowDto::from_times(event.sale_starts_at, event.sale_ends_at),
+            published_at: event.published_at,
+            created_at: event.created_at,
+            updated_at: event.updated_at,
+        }
+    }
 }
 
-/// Contenedor genérico para respuestas paginadas
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
-#[aliases(PaginatedEventSummaryResponse = PaginatedResponseDto<EventSummaryDto>)]
+/// A lifecycle message: the envelope stored in the outbox and sent to
+/// `events.lifecycle` (contract, "Message").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventMessage {
+    /// `EventPublished` or `EventUpdated`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Same as the Kafka key and `event.id`.
+    pub event_id: Uuid,
+    /// Same as `event.version`.
+    pub version: i32,
+    /// When the change was committed (UTC).
+    pub occurred_at: DateTime<Utc>,
+    /// The full event at that version.
+    pub event: EventDto,
+}
+
+impl EventMessage {
+    pub fn new(kind: &str, event: EventDto, occurred_at: DateTime<Utc>) -> Self {
+        EventMessage {
+            kind: kind.to_string(),
+            event_id: event.id,
+            version: event.version,
+            occurred_at,
+            event,
+        }
+    }
+}
+
+/// An item of the public list.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct EventSummaryDto {
+    /// Event id.
+    pub id: Uuid,
+    /// Event name.
+    pub name: String,
+    /// Headliner.
+    pub artist: Option<String>,
+    /// When the show starts (UTC).
+    pub event_starts_at: Option<DateTime<Utc>>,
+    /// Venue in Venue Service.
+    pub venue_id: Option<Uuid>,
+    /// Poster image URL.
+    pub poster_url: Option<String>,
+    /// Lowest zone price in thousandths of a US dollar. Null when no zone is priced.
+    #[schema(example = 30000)]
+    pub min_price: Option<i64>,
+    /// Always `USD`.
+    #[schema(example = "USD")]
+    pub currency: String,
+    /// When tickets are on sale.
+    pub sales_window: Option<SalesWindowDto>,
+}
+
+impl EventSummaryDto {
+    pub fn from_model(event: event::Model, min_price: Option<i64>) -> Self {
+        EventSummaryDto {
+            id: event.id,
+            name: event.name,
+            artist: event.artist,
+            event_starts_at: event.event_starts_at,
+            venue_id: event.venue_id,
+            poster_url: event.poster_url,
+            min_price,
+            currency: CURRENCY_USD.to_string(),
+            sales_window: SalesWindowDto::from_times(event.sale_starts_at, event.sale_ends_at),
+        }
+    }
+}
+
+/// An item of the organizer's own list. Fields not set yet are null.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct MyEventSummaryDto {
+    /// Event id.
+    pub id: Uuid,
+    /// Current version (ADR-004).
+    pub version: i32,
+    /// `Draft` or `Scheduled`.
+    pub status: EventStatus,
+    /// Event name.
+    pub name: String,
+    /// Headliner.
+    pub artist: Option<String>,
+    /// When the show starts (UTC).
+    pub event_starts_at: Option<DateTime<Utc>>,
+    /// Venue in Venue Service.
+    pub venue_id: Option<Uuid>,
+    /// Poster image URL.
+    pub poster_url: Option<String>,
+    /// When tickets are on sale.
+    pub sales_window: Option<SalesWindowDto>,
+    /// When the event became public (UTC). Null until published.
+    pub published_at: Option<DateTime<Utc>>,
+    /// When the event was last changed (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<event::Model> for MyEventSummaryDto {
+    fn from(event: event::Model) -> Self {
+        MyEventSummaryDto {
+            id: event.id,
+            version: event.version,
+            status: event.status,
+            name: event.name,
+            artist: event.artist,
+            event_starts_at: event.event_starts_at,
+            venue_id: event.venue_id,
+            poster_url: event.poster_url,
+            sales_window: SalesWindowDto::from_times(event.sale_starts_at, event.sale_ends_at),
+            published_at: event.published_at,
+            updated_at: event.updated_at,
+        }
+    }
+}
+
+/// A page of a list.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[aliases(
+    PaginatedEventSummaryResponse = PaginatedResponseDto<EventSummaryDto>,
+    PaginatedMyEventSummaryResponse = PaginatedResponseDto<MyEventSummaryDto>
+)]
 pub struct PaginatedResponseDto<T> {
-    /// Events matching the filters on the requested page. Empty when no events match or the page is beyond the last page.
+    /// Events on the requested page. Empty when none match or the page is beyond the last.
     pub items: Vec<T>,
     /// Effective page number, starting at 1.
     pub page: u64,
-    /// Effective maximum number of events per page, between 1 and 100.
+    /// Effective page size.
     pub per_page: u64,
-    /// Total number of events matching the filters across all pages.
+    /// Events matching the filters across all pages.
     pub total_items: u64,
-    /// Number of pages for the selected page size. Zero when no events match.
+    /// Pages for this page size. Zero when no events match.
     pub total_pages: u64,
+}
+
+impl<T> PaginatedResponseDto<T> {
+    pub fn new(items: Vec<T>, page: u64, per_page: u64, total_items: u64) -> Self {
+        PaginatedResponseDto {
+            items,
+            page,
+            per_page,
+            total_items,
+            total_pages: total_items.div_ceil(per_page),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_tells_absent_null_and_value_apart() {
+        let body: PatchEventRequest =
+            serde_json::from_str(r#"{"artist": "Band", "tour": null}"#).unwrap();
+        assert_eq!(body.artist, Patch::Value("Band".to_string()));
+        assert_eq!(body.tour, Patch::Null);
+        assert_eq!(body.name, Patch::Absent);
+        assert!(body.description.is_absent());
+    }
+
+    #[test]
+    fn unknown_and_server_owned_fields_are_rejected() {
+        for body in [
+            r#"{"date": "2099-01-01T00:00:00Z"}"#,
+            r#"{"status": "Scheduled"}"#,
+            r#"{"organizer_id": "11111111-1111-1111-1111-111111111111"}"#,
+            r#"{"version": 2}"#,
+        ] {
+            let error = serde_json::from_str::<PatchEventRequest>(body).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{body}: {error}"
+            );
+            assert!(
+                serde_json::from_str::<CreateEventRequest>(body).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn sales_window_needs_both_times() {
+        assert!(
+            serde_json::from_str::<SalesWindowRequest>(r#"{"starts_at": "2099-01-01T00:00:00Z"}"#)
+                .is_err()
+        );
+    }
 }

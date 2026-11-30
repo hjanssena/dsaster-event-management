@@ -1,45 +1,213 @@
-use async_trait::async_trait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, ModelTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
-};
+//! Event data access on PostgreSQL (data model, ADR-011: no in-memory mock).
+
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionTrait, sea_query::Expr,
+};
 use uuid::Uuid;
 
 use crate::core::error::AppError;
-use crate::model::{
-    dtos::{
-        CreateEventRequestDto, EventConfirmationDto, EventMediaDto, EventPaginationQueryDto,
-        EventPricingTierDto, EventResponseDto, EventSaleDto, EventScheduleDto, EventSummaryDto,
-        PaginatedEventSummaryResponse, PaginatedResponseDto,
-    },
-    event, event_media, event_pricing_tier, event_sale, event_schedule,
-};
+use crate::model::dtos::{EventDto, EventMessage};
+use crate::model::event::{self, EventStatus};
+use crate::model::{event_pricing_tier, idempotency_key, outbox};
 
-/// Contrato para el acceso a datos de eventos
-#[async_trait]
-pub trait EventRepository: Send + Sync {
-    /// Busca un evento por su ID con todas sus relaciones cargadas
-    async fn find_by_id(&self, id: Uuid) -> Result<Option<EventResponseDto>, AppError>;
-
-    /// Busca eventos de forma paginada aplicando filtros opcionales
-    async fn find_paginated(
-        &self,
-        query: &EventPaginationQueryDto,
-    ) -> Result<PaginatedEventSummaryResponse, AppError>;
-
-    /// Crea y persiste un evento de forma atómica en base de datos
-    async fn create_event(
-        &self,
-        dto: &CreateEventRequestDto,
-        event_id: Uuid,
-        organizer_id: Uuid,
-    ) -> Result<EventConfirmationDto, AppError>;
+/// Filters of the public list, combined with the visibility rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishedFilter {
+    pub venue_id: Option<Uuid>,
+    pub organizer_id: Option<Uuid>,
 }
 
-/// Implementación de producción respaldada por SeaORM y PostgreSQL/MySQL
+/// One page of a list and the number of matching events across all pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total_items: u64,
+}
+
+/// Show details of a new draft, already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub name: String,
+    pub artist: Option<String>,
+    pub tour: Option<String>,
+    pub support_acts: Vec<String>,
+    pub event_starts_at: Option<DateTime<Utc>>,
+    pub doors_open_at: Option<DateTime<Utc>>,
+    pub description: Option<String>,
+    pub poster_url: Option<String>,
+}
+
+/// The `Idempotency-Key` of a create, scoped to the organizer (data model §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRecord {
+    pub key: Uuid,
+    /// SHA-256 hex of the request as parsed.
+    pub request_hash: String,
+    /// Records older than this are treated as unused.
+    pub ttl_hours: i32,
+}
+
+/// What a create with an `Idempotency-Key` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CreateOutcome {
+    /// A new draft; the body is the `201` response.
+    Created(serde_json::Value),
+    /// The key was already used with the same request: its stored response.
+    Replayed {
+        status: u16,
+        body: serde_json::Value,
+    },
+    /// The key was already used with a different request.
+    Mismatch,
+}
+
+/// Active zones of an event, for the scheduling checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZoneSummary {
+    /// Zones not soft-deleted.
+    pub active: u64,
+    /// Active zones without a price.
+    pub unpriced: u64,
+}
+
+impl ZoneSummary {
+    /// Counts the active zones and the unpriced ones among them.
+    pub fn of(zones: &[event_pricing_tier::Model]) -> Self {
+        ZoneSummary {
+            active: zones.len() as u64,
+            unpriced: zones.iter().filter(|zone| zone.price.is_none()).count() as u64,
+        }
+    }
+}
+
+/// A zone row to update in place: its id, the map's name, and a new price
+/// (`None` keeps the current one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneUpdate {
+    pub id: Uuid,
+    pub name: String,
+    pub price: Option<i64>,
+}
+
+/// A zone row to add: its `venue_zone_id`, the map's name and its price, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneInsert {
+    pub venue_zone_id: String,
+    pub name: String,
+    pub price: Option<i64>,
+}
+
+/// The venue and zone writes of a venue save (ADR-001).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VenueWrites {
+    pub venue_id: Uuid,
+    pub venue_map_version: i32,
+    /// Active zone rows to soft-delete.
+    pub soft_delete: Vec<Uuid>,
+    pub update: Vec<ZoneUpdate>,
+    pub insert: Vec<ZoneInsert>,
+}
+
+/// Column changes of an accepted edit. `None` leaves a column as it is; for
+/// nullable columns, `Some(None)` clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventUpdate {
+    pub name: Option<String>,
+    pub artist: Option<Option<String>>,
+    pub tour: Option<Option<String>>,
+    pub support_acts: Option<Vec<String>>,
+    pub event_starts_at: Option<Option<DateTime<Utc>>>,
+    pub doors_open_at: Option<Option<DateTime<Utc>>>,
+    pub description: Option<Option<String>>,
+    pub poster_url: Option<Option<String>>,
+    pub sale_starts_at: Option<DateTime<Utc>>,
+    pub sale_ends_at: Option<DateTime<Utc>>,
+    /// Scheduling: `Draft` to `Scheduled`. The update then also requires `status = 'Draft'`.
+    pub schedule: bool,
+    /// A venue save: the venue, its map version and the zone writes.
+    pub venue: Option<VenueWrites>,
+}
+
+/// What the service decided for an editable event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Apply these changes and increment `version`.
+    Apply(Box<EventUpdate>),
+    /// Change nothing and return the event as it is.
+    Unchanged,
+}
+
+/// Decides an edit from the event, read under its row lock, and its active zones.
+/// An error rolls the edit back.
+pub type Decide = Box<
+    dyn FnOnce(&event::Model, &[event_pricing_tier::Model]) -> Result<Decision, AppError> + Send,
+>;
+
+/// What an edit did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// The event after the edit, with its active zones.
+    Updated(Box<event::Model>, Vec<event_pricing_tier::Model>),
+    /// No such event for this organizer.
+    NotFound,
+    /// The event is `Scheduled` and its sales have opened (C5).
+    Locked,
+}
+
+#[async_trait]
+pub trait EventRepository: Send + Sync {
+    /// An event and its active zones (soft-deleted zones excluded), whatever its state.
+    async fn find_by_id(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(event::Model, Vec<event_pricing_tier::Model>)>, AppError>;
+
+    /// Published events whose show has not started (database clock), soonest first,
+    /// each with its lowest active zone price. `page` starts at 1.
+    async fn list_published(
+        &self,
+        filter: PublishedFilter,
+        page: u64,
+        per_page: u64,
+    ) -> Result<Page<(event::Model, Option<i64>)>, AppError>;
+
+    /// Creates a draft under an `Idempotency-Key`, in one transaction with the key
+    /// row, or returns the response stored for that key (data model §4, ADR-008).
+    async fn create_draft(
+        &self,
+        organizer_id: Uuid,
+        idempotency: IdempotencyRecord,
+        new: NewEvent,
+    ) -> Result<CreateOutcome, AppError>;
+
+    /// Edits an event of `organizer_id` in one transaction: row lock, sale lock by
+    /// the database clock, `decide`, conditional update with the version increment
+    /// (design §3, ADR-002, ADR-004).
+    async fn update_event(
+        &self,
+        id: Uuid,
+        organizer_id: Uuid,
+        visibility_lead_days: u32,
+        decide: Decide,
+    ) -> Result<EditOutcome, AppError>;
+
+    /// The organizer's events in any state, most recently updated first.
+    async fn list_by_organizer(
+        &self,
+        organizer_id: Uuid,
+        status: Option<EventStatus>,
+        page: u64,
+        per_page: u64,
+    ) -> Result<Page<event::Model>, AppError>;
+}
+
+/// The repository on the service's database.
 pub struct SeaOrmEventRepository {
     db: DatabaseConnection,
 }
@@ -50,378 +218,436 @@ impl SeaOrmEventRepository {
     }
 }
 
+/// Rows to skip before `page` (from 1), saturating for absurd page numbers.
+fn offset(page: u64, per_page: u64) -> u64 {
+    page.saturating_sub(1).saturating_mul(per_page)
+}
+
+/// Writes the outbox row of a change: the message envelope with the full event at
+/// its version (ADR-004). Callers run it in the transaction that made the change.
+pub(crate) async fn write_outbox<C: ConnectionTrait>(
+    conn: &C,
+    event: &event::Model,
+    zones: &[event_pricing_tier::Model],
+    kind: &str,
+    occurred_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let dto = EventDto::from_models(event.clone(), zones.to_vec());
+    let payload = serde_json::to_value(EventMessage::new(kind, dto, occurred_at))
+        .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+    outbox::ActiveModel {
+        event_id: Set(event.id),
+        kind: Set(kind.to_string()),
+        version: Set(event.version),
+        payload: Set(payload),
+        ..Default::default()
+    }
+    .insert(conn)
+    .await?;
+    Ok(())
+}
+
+/// The active zones of an event, in the order reads use.
+pub(crate) async fn active_zones<C: ConnectionTrait>(
+    conn: &C,
+    event_id: Uuid,
+) -> Result<Vec<event_pricing_tier::Model>, AppError> {
+    Ok(event_pricing_tier::Entity::find()
+        .filter(event_pricing_tier::Column::EventId.eq(event_id))
+        .filter(event_pricing_tier::Column::DeletedAt.is_null())
+        .order_by_asc(event_pricing_tier::Column::VenueZoneId)
+        .all(conn)
+        .await?)
+}
+
+#[derive(Debug, FromQueryResult)]
+struct MinPrice {
+    event_id: Uuid,
+    min_price: Option<i64>,
+}
+
 #[async_trait]
 impl EventRepository for SeaOrmEventRepository {
-    async fn find_by_id(&self, id: Uuid) -> Result<Option<EventResponseDto>, AppError> {
-        let event_model = match event::Entity::find_by_id(id).one(&self.db).await? {
-            Some(m) => m,
-            None => return Ok(None),
+    async fn find_by_id(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(event::Model, Vec<event_pricing_tier::Model>)>, AppError> {
+        let Some(event) = event::Entity::find_by_id(id).one(&self.db).await? else {
+            return Ok(None);
         };
-
-        // Cargar colecciones anidadas del agregado
-        let schedules = event_model
-            .find_related(event_schedule::Entity)
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .map(|s| EventScheduleDto {
-                id: s.id,
-                starts_at: s.starts_at,
-                ends_at: s.ends_at,
-            })
-            .collect();
-
-        let pricing_tiers = event_model
-            .find_related(event_pricing_tier::Entity)
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .map(|p| EventPricingTierDto {
-                id: p.id,
-                name: p.name,
-                description: p.description,
-                price: p.price,
-                currency: p.currency,
-            })
-            .collect();
-
-        let sales = event_model
-            .find_related(event_sale::Entity)
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .map(|s| EventSaleDto {
-                id: s.id,
-                starts_at: s.starts_at,
-                ends_at: s.ends_at,
-            })
-            .collect();
-
-        let media = event_model
-            .find_related(event_media::Entity)
-            .all(&self.db)
-            .await?
-            .into_iter()
-            .map(|m| EventMediaDto {
-                id: m.id,
-                media_type: m.media_type,
-                url: m.url,
-            })
-            .collect();
-
-        Ok(Some(EventResponseDto {
-            id: event_model.id,
-            organizer_id: event_model.organizer_id,
-            venue_id: event_model.venue_id,
-            name: event_model.name,
-            description: event_model.description,
-            event_type: event_model.event_type,
-            age_policy: event_model.age_policy,
-            status: event_model.status,
-            terms: event_model.terms,
-            artist: event_model.artist,
-            schedules,
-            pricing_tiers,
-            sales,
-            media,
-            created_at: event_model.created_at,
-            updated_at: event_model.updated_at,
-        }))
+        // Every read of zone prices ignores soft-deleted rows (data model §2). The
+        // contract gives zones no order; `venue_zone_id` keeps it stable.
+        let zones = active_zones(&self.db, id).await?;
+        Ok(Some((event, zones)))
     }
 
-    async fn find_paginated(
+    async fn list_published(
         &self,
-        query: &EventPaginationQueryDto,
-    ) -> Result<PaginatedEventSummaryResponse, AppError> {
-        let mut select = event::Entity::find();
-
-        if let Some(id) = query.id {
-            select = select.filter(event::Column::Id.eq(id));
+        filter: PublishedFilter,
+        page: u64,
+        per_page: u64,
+    ) -> Result<Page<(event::Model, Option<i64>)>, AppError> {
+        // Published, and the show has not started by the database clock (ADR-002).
+        let mut query = event::Entity::find()
+            .filter(event::Column::PublishedAt.is_not_null())
+            .filter(Expr::col(event::Column::EventStartsAt).gt(Expr::current_timestamp()));
+        if let Some(venue_id) = filter.venue_id {
+            query = query.filter(event::Column::VenueId.eq(venue_id));
         }
-        if let Some(ref status) = query.status {
-            select = select.filter(event::Column::Status.eq(status));
-        }
-        if let Some(venue_id) = query.venue_id {
-            select = select.filter(event::Column::VenueId.eq(venue_id));
-        }
-        if let Some(organizer_id) = query.organizer_id {
-            select = select.filter(event::Column::OrganizerId.eq(organizer_id));
+        if let Some(organizer_id) = filter.organizer_id {
+            query = query.filter(event::Column::OrganizerId.eq(organizer_id));
         }
 
-        select = select.order_by_desc(event::Column::CreatedAt);
-
-        let page = query.page.unwrap_or(1).max(1);
-        let per_page = query.per_page.unwrap_or(10).clamp(1, 100);
-
-        let paginator = select.paginate(&self.db, per_page);
-        let total_items = paginator.num_items().await?;
-        let total_pages = paginator.num_pages().await?;
-
-        let events_page = if total_items == 0 || (page - 1) >= total_pages {
-            Vec::new()
-        } else {
-            paginator.fetch_page(page - 1).await?
-        };
-
-        let mut items = Vec::with_capacity(events_page.len());
-        for ev in events_page {
-            let schedules = ev
-                .find_related(event_schedule::Entity)
-                .all(&self.db)
-                .await?
-                .into_iter()
-                .map(|s| EventScheduleDto {
-                    id: s.id,
-                    starts_at: s.starts_at,
-                    ends_at: s.ends_at,
-                })
-                .collect();
-
-            let pricing_tiers = ev
-                .find_related(event_pricing_tier::Entity)
-                .all(&self.db)
-                .await?;
-
-            let min_price = pricing_tiers.iter().map(|t| t.price).min();
-
-            items.push(EventSummaryDto {
-                id: ev.id,
-                organizer_id: ev.organizer_id,
-                venue_id: ev.venue_id,
-                name: ev.name,
-                event_type: ev.event_type,
-                status: ev.status,
-                artist: ev.artist,
-                schedules,
-                min_price,
+        let total_items = query.clone().count(&self.db).await?;
+        let events = query
+            .order_by_asc(event::Column::EventStartsAt)
+            .order_by_asc(event::Column::Id)
+            .offset(offset(page, per_page))
+            .limit(per_page)
+            .all(&self.db)
+            .await?;
+        if events.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                total_items,
             });
         }
 
-        Ok(PaginatedResponseDto {
-            items,
-            page,
-            per_page,
-            total_items,
-            total_pages,
-        })
-    }
-
-    async fn create_event(
-        &self,
-        dto: &CreateEventRequestDto,
-        event_id: Uuid,
-        organizer_id: Uuid,
-    ) -> Result<EventConfirmationDto, AppError> {
-        let now = chrono::Utc::now();
-        let status = "Scheduled".to_string();
-
-        let tx = self.db.begin().await?;
-
-        let event_active = event::ActiveModel {
-            id: Set(event_id),
-            organizer_id: Set(organizer_id),
-            venue_id: Set(dto.venue_id),
-            name: Set(dto.name.clone()),
-            description: Set(dto.description.clone()),
-            event_type: Set(dto
-                .event_type
-                .clone()
-                .unwrap_or_else(|| "Concert".to_string())),
-            age_policy: Set(dto
-                .age_policy
-                .clone()
-                .unwrap_or_else(|| "All ages".to_string())),
-            status: Set(status.clone()),
-            terms: Set(dto.terms.clone()),
-            artist: Set(Some(dto.artist.clone())),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        event_active.insert(&tx).await?;
-
-        let schedule_active = event_schedule::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            event_id: Set(event_id),
-            starts_at: Set(dto.date),
-            ends_at: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        schedule_active.insert(&tx).await?;
-
-        tx.commit().await?;
-
-        Ok(EventConfirmationDto {
-            id: event_id,
-            message: "Event created successfully".to_string(),
-            name: dto.name.clone(),
-            artist: dto.artist.clone(),
-            date: dto.date,
-            venue_id: dto.venue_id,
-            status,
-            created_at: now,
-        })
-    }
-}
-
-/// Implementación en memoria para pruebas unitarias sin dependencias externas
-#[derive(Clone, Default)]
-pub struct MockEventRepository {
-    storage: Arc<RwLock<HashMap<Uuid, EventResponseDto>>>,
-}
-
-impl MockEventRepository {
-    pub fn new() -> Self {
-        Self {
-            storage: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    pub async fn insert(&self, event: EventResponseDto) {
-        let mut lock = self.storage.write().await;
-        lock.insert(event.id, event);
-    }
-}
-
-#[async_trait]
-impl EventRepository for MockEventRepository {
-    async fn find_by_id(&self, id: Uuid) -> Result<Option<EventResponseDto>, AppError> {
-        let lock = self.storage.read().await;
-        Ok(lock.get(&id).cloned())
-    }
-
-    async fn find_paginated(
-        &self,
-        query: &EventPaginationQueryDto,
-    ) -> Result<PaginatedEventSummaryResponse, AppError> {
-        let lock = self.storage.read().await;
-        let page = query.page.unwrap_or(1).max(1);
-        let per_page = query.per_page.unwrap_or(10).clamp(1, 100);
-
-        let mut filtered: Vec<EventResponseDto> = lock
-            .values()
-            .filter(|ev| {
-                if query.id.is_some_and(|id| ev.id != id) {
-                    return false;
-                }
-                if query
-                    .status
-                    .as_ref()
-                    .is_some_and(|status| &ev.status != status)
-                {
-                    return false;
-                }
-                if query
-                    .venue_id
-                    .is_some_and(|venue_id| ev.venue_id != venue_id)
-                {
-                    return false;
-                }
-                if query
-                    .organizer_id
-                    .is_some_and(|organizer_id| ev.organizer_id != organizer_id)
-                {
-                    return false;
-                }
-                true
-            })
-            .cloned()
-            .collect();
-
-        // Ordenar por created_at descendente
-        filtered.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-
-        let total_items = filtered.len() as u64;
-        let total_pages = if total_items == 0 {
-            0
-        } else {
-            total_items.div_ceil(per_page)
-        };
-
-        let start = ((page - 1) * per_page) as usize;
-        let page_items = if start >= filtered.len() {
-            Vec::new()
-        } else {
-            let end = (start + per_page as usize).min(filtered.len());
-            filtered[start..end].to_vec()
-        };
-
-        let items = page_items
+        // One grouped query for the whole page, never one per event.
+        let ids: Vec<Uuid> = events.iter().map(|event| event.id).collect();
+        let min_prices: HashMap<Uuid, Option<i64>> = event_pricing_tier::Entity::find()
+            .select_only()
+            .column(event_pricing_tier::Column::EventId)
+            .column_as(
+                Expr::col(event_pricing_tier::Column::Price).min(),
+                "min_price",
+            )
+            .filter(event_pricing_tier::Column::EventId.is_in(ids))
+            .filter(event_pricing_tier::Column::DeletedAt.is_null())
+            .group_by(event_pricing_tier::Column::EventId)
+            .into_model::<MinPrice>()
+            .all(&self.db)
+            .await?
             .into_iter()
-            .map(|ev| {
-                let min_price = ev.pricing_tiers.iter().map(|p| p.price).min();
-                EventSummaryDto {
-                    id: ev.id,
-                    organizer_id: ev.organizer_id,
-                    venue_id: ev.venue_id,
-                    name: ev.name,
-                    event_type: ev.event_type,
-                    status: ev.status,
-                    artist: ev.artist,
-                    schedules: ev.schedules,
-                    min_price,
-                }
-            })
+            .map(|row| (row.event_id, row.min_price))
             .collect();
 
-        Ok(PaginatedResponseDto {
-            items,
-            page,
-            per_page,
-            total_items,
-            total_pages,
-        })
+        let items = events
+            .into_iter()
+            .map(|event| {
+                let min_price = min_prices.get(&event.id).copied().flatten();
+                (event, min_price)
+            })
+            .collect();
+        Ok(Page { items, total_items })
     }
 
-    async fn create_event(
+    async fn create_draft(
         &self,
-        dto: &CreateEventRequestDto,
-        event_id: Uuid,
         organizer_id: Uuid,
-    ) -> Result<EventConfirmationDto, AppError> {
-        let now = chrono::Utc::now();
-        let status = "Scheduled".to_string();
+        idempotency: IdempotencyRecord,
+        new: NewEvent,
+    ) -> Result<CreateOutcome, AppError> {
+        // A repeat that read no row because the first request rolled back between its
+        // conflict and its read creates the draft itself, on one more attempt.
+        for _ in 0..2 {
+            let txn = self.db.begin().await?;
+            // Expiry is exact per key, even between cleanup runs.
+            txn.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM idempotency_keys WHERE organizer_id = $1 AND key = $2 \
+                 AND created_at < now() - make_interval(hours => $3)",
+                [
+                    organizer_id.into(),
+                    idempotency.key.into(),
+                    idempotency.ttl_hours.into(),
+                ],
+            ))
+            .await?;
+            // Waits on an uncommitted row with the same key, bounded by statement_timeout.
+            let inserted = txn
+                .query_one(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO idempotency_keys (organizer_id, key, request_hash) \
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING key",
+                    [
+                        organizer_id.into(),
+                        idempotency.key.into(),
+                        idempotency.request_hash.clone().into(),
+                    ],
+                ))
+                .await?
+                .is_some();
 
-        let full_event = EventResponseDto {
-            id: event_id,
-            organizer_id,
-            venue_id: dto.venue_id,
-            name: dto.name.clone(),
-            description: dto.description.clone(),
-            event_type: dto
-                .event_type
-                .clone()
-                .unwrap_or_else(|| "Concert".to_string()),
-            age_policy: dto
-                .age_policy
-                .clone()
-                .unwrap_or_else(|| "All ages".to_string()),
-            status: status.clone(),
-            terms: dto.terms.clone(),
-            artist: Some(dto.artist.clone()),
-            schedules: vec![EventScheduleDto {
-                id: Uuid::new_v4(),
-                starts_at: dto.date,
-                ends_at: None,
-            }],
-            pricing_tiers: vec![],
-            sales: vec![],
-            media: vec![],
-            created_at: now,
-            updated_at: now,
+            if inserted {
+                let event = event::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    organizer_id: Set(organizer_id),
+                    name: Set(new.name.clone()),
+                    artist: Set(new.artist.clone()),
+                    tour: Set(new.tour.clone()),
+                    support_acts: Set(new.support_acts.clone()),
+                    event_starts_at: Set(new.event_starts_at),
+                    doors_open_at: Set(new.doors_open_at),
+                    description: Set(new.description.clone()),
+                    poster_url: Set(new.poster_url.clone()),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+                let body = serde_json::to_value(EventDto::from_models(event, Vec::new()))
+                    .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+                txn.execute(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "UPDATE idempotency_keys SET response_status = 201, response_body = $3 \
+                     WHERE organizer_id = $1 AND key = $2",
+                    [
+                        organizer_id.into(),
+                        idempotency.key.into(),
+                        body.clone().into(),
+                    ],
+                ))
+                .await?;
+                txn.commit().await?;
+                return Ok(CreateOutcome::Created(body));
+            }
+
+            txn.rollback().await?;
+            let stored = idempotency_key::Entity::find_by_id((organizer_id, idempotency.key))
+                .one(&self.db)
+                .await?;
+            match stored {
+                Some(row) if row.request_hash != idempotency.request_hash => {
+                    return Ok(CreateOutcome::Mismatch);
+                }
+                Some(row) => {
+                    let status = row.response_status.unwrap_or(201);
+                    return Ok(CreateOutcome::Replayed {
+                        status: u16::try_from(status).unwrap_or(201),
+                        body: row.response_body.unwrap_or(serde_json::Value::Null),
+                    });
+                }
+                None => continue,
+            }
+        }
+        Err(AppError::service_unavailable(
+            "The create with this Idempotency-Key is still being retried",
+        ))
+    }
+
+    async fn update_event(
+        &self,
+        id: Uuid,
+        organizer_id: Uuid,
+        visibility_lead_days: u32,
+        decide: Decide,
+    ) -> Result<EditOutcome, AppError> {
+        let txn = self.db.begin().await?;
+
+        // 1. Row lock, and whether the sale lock allows edits, by the database clock.
+        let Some(row) = txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT *, (status = 'Draft' OR sale_starts_at > now()) AS editable \
+                 FROM events WHERE id = $1 AND organizer_id = $2 FOR UPDATE",
+                [id.into(), organizer_id.into()],
+            ))
+            .await?
+        else {
+            return Ok(EditOutcome::NotFound);
+        };
+        let current = event::Model::from_query_result(&row, "")?;
+        let editable: bool = row.try_get("", "editable")?;
+        if !editable {
+            return Ok(EditOutcome::Locked);
+        }
+
+        // 2. Active zones, for the scheduling checks and venue saves.
+        let zones_now = active_zones(&txn, id).await?;
+
+        // 3. The service's decision; an error rolls back.
+        let update = match decide(&current, &zones_now)? {
+            Decision::Unchanged => {
+                txn.commit().await?;
+                return Ok(EditOutcome::Updated(Box::new(current), zones_now));
+            }
+            Decision::Apply(update) => *update,
         };
 
-        self.insert(full_event).await;
+        // 4. The lock check and the write are one statement (ADR-002).
+        let schedule = update.schedule;
+        let mut changes = <event::ActiveModel as Default>::default();
+        if let Some(name) = update.name {
+            changes.name = Set(name);
+        }
+        if let Some(artist) = update.artist {
+            changes.artist = Set(artist);
+        }
+        if let Some(tour) = update.tour {
+            changes.tour = Set(tour);
+        }
+        if let Some(acts) = update.support_acts {
+            changes.support_acts = Set(acts);
+        }
+        if let Some(starts) = update.event_starts_at {
+            changes.event_starts_at = Set(starts);
+        }
+        if let Some(doors) = update.doors_open_at {
+            changes.doors_open_at = Set(doors);
+        }
+        if let Some(description) = update.description {
+            changes.description = Set(description);
+        }
+        if let Some(url) = update.poster_url {
+            changes.poster_url = Set(url);
+        }
+        if let Some(starts) = update.sale_starts_at {
+            changes.sale_starts_at = Set(Some(starts));
+        }
+        if let Some(ends) = update.sale_ends_at {
+            changes.sale_ends_at = Set(Some(ends));
+        }
+        if schedule {
+            changes.status = Set(EventStatus::Scheduled);
+        }
+        if let Some(venue) = &update.venue {
+            changes.venue_id = Set(Some(venue.venue_id));
+            changes.venue_map_version = Set(Some(venue.venue_map_version));
+        }
+        let mut query = event::Entity::update_many()
+            .set(changes)
+            .col_expr(
+                event::Column::Version,
+                Expr::col(event::Column::Version).add(1),
+            )
+            .col_expr(event::Column::UpdatedAt, Expr::current_timestamp().into())
+            .filter(event::Column::Id.eq(id))
+            .filter(
+                Condition::any()
+                    .add(event::Column::Status.eq(EventStatus::Draft))
+                    .add(Expr::col(event::Column::SaleStartsAt).gt(Expr::current_timestamp())),
+            );
+        if schedule {
+            query = query.filter(event::Column::Status.eq(EventStatus::Draft));
+        }
+        let Some(updated) = query.exec_with_returning(&txn).await?.into_iter().next() else {
+            // The database clock passed sale_starts_at since step 1.
+            return Ok(EditOutcome::Locked);
+        };
 
-        Ok(EventConfirmationDto {
-            id: event_id,
-            message: "Event created successfully".to_string(),
-            name: dto.name.clone(),
-            artist: dto.artist.clone(),
-            date: dto.date,
-            venue_id: dto.venue_id,
-            status,
-            created_at: now,
-        })
+        // 4b. Zone writes of a venue save, after the lock passed (ADR-001). Soft
+        //     deletes first, so a re-added zone never meets an active duplicate.
+        if let Some(venue) = update.venue {
+            if !venue.soft_delete.is_empty() {
+                event_pricing_tier::Entity::update_many()
+                    .col_expr(
+                        event_pricing_tier::Column::DeletedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .col_expr(
+                        event_pricing_tier::Column::UpdatedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .filter(event_pricing_tier::Column::Id.is_in(venue.soft_delete))
+                    .exec(&txn)
+                    .await?;
+            }
+            for zone in venue.update {
+                let mut changes = event_pricing_tier::ActiveModel {
+                    name: Set(zone.name),
+                    ..Default::default()
+                };
+                if let Some(price) = zone.price {
+                    changes.price = Set(Some(price));
+                }
+                event_pricing_tier::Entity::update_many()
+                    .set(changes)
+                    .col_expr(
+                        event_pricing_tier::Column::UpdatedAt,
+                        Expr::current_timestamp().into(),
+                    )
+                    .filter(event_pricing_tier::Column::Id.eq(zone.id))
+                    .exec(&txn)
+                    .await?;
+            }
+            for zone in venue.insert {
+                event_pricing_tier::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    event_id: Set(id),
+                    venue_zone_id: Set(zone.venue_zone_id),
+                    name: Set(zone.name),
+                    price: Set(zone.price),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+            }
+        }
+
+        // 5. A scheduled event that reached its visibility moment is published by
+        //    this request, without a second version increment (ADR-003).
+        let published_now =
+            if updated.status == EventStatus::Scheduled && updated.published_at.is_none() {
+                let lead_days = i32::try_from(visibility_lead_days).unwrap_or(i32::MAX);
+                match txn
+                    .query_one(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "UPDATE events SET published_at = now() \
+                     WHERE id = $1 AND status = 'Scheduled' AND published_at IS NULL \
+                     AND sale_starts_at <= now() + make_interval(hours => 24 * $2) \
+                     RETURNING *",
+                        [id.into(), lead_days.into()],
+                    ))
+                    .await?
+                {
+                    Some(row) => Some(event::Model::from_query_result(&row, "")?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+        // 6. The outbox row, decided from this edit's own rows (ADR-004).
+        let zones = active_zones(&txn, id).await?;
+        let (event, message) = match published_now {
+            Some(published) => {
+                let occurred_at = published.published_at.unwrap_or(published.updated_at);
+                (published, Some((outbox::EVENT_PUBLISHED, occurred_at)))
+            }
+            None if updated.published_at.is_some() => {
+                let occurred_at = updated.updated_at;
+                (updated, Some((outbox::EVENT_UPDATED, occurred_at)))
+            }
+            None => (updated, None),
+        };
+        if let Some((kind, occurred_at)) = message {
+            write_outbox(&txn, &event, &zones, kind, occurred_at).await?;
+        }
+
+        // 7. Commit and return the event with its active zones.
+        txn.commit().await?;
+        Ok(EditOutcome::Updated(Box::new(event), zones))
+    }
+
+    async fn list_by_organizer(
+        &self,
+        organizer_id: Uuid,
+        status: Option<EventStatus>,
+        page: u64,
+        per_page: u64,
+    ) -> Result<Page<event::Model>, AppError> {
+        let mut query = event::Entity::find().filter(event::Column::OrganizerId.eq(organizer_id));
+        if let Some(status) = status {
+            query = query.filter(event::Column::Status.eq(status));
+        }
+        let total_items = query.clone().count(&self.db).await?;
+        let items = query
+            .order_by_desc(event::Column::UpdatedAt)
+            .order_by_desc(event::Column::Id)
+            .offset(offset(page, per_page))
+            .limit(per_page)
+            .all(&self.db)
+            .await?;
+        Ok(Page { items, total_items })
     }
 }

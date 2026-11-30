@@ -1,83 +1,73 @@
+//! Event read endpoints through the real router on a real database (ADR-011).
+
+mod common;
+
 use axum::{
-    Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
-    routing::get,
+    response::Response,
 };
-use chrono::{Duration, Utc};
-use rust_decimal::Decimal;
-use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use eventManagement_api::{
-    AppState, api,
-    model::dtos::{
-        EventConfirmationDto, EventMediaDto, EventPricingTierDto, EventResponseDto, EventSaleDto,
-        EventScheduleDto, PaginatedEventSummaryResponse,
-    },
-    openapi,
-    repository::{
-        DEV_ORGANIZER_ID, DEV_VENUE_OWNER_ID, MockEventRepository, MockPartnerRepository,
-    },
-    service::{AuthService, EventService, MockTokenVerifier, MockVenueClient, VenueClient},
-};
+use common::auth::{ORGANIZER_ID, bearer, organizer_bearer, token_with_role, venue_owner_bearer};
+use common::db::TestDb;
+use common::fixtures::{draft, insert, published, scheduled, started, zone};
 
-fn create_test_app(
-    mock_repo: Arc<MockEventRepository>,
-    venue_client: Arc<dyn VenueClient>,
-) -> Router {
-    let service = Arc::new(EventService::new(mock_repo, venue_client));
-    let auth_service = Arc::new(AuthService::new(
-        Arc::new(MockTokenVerifier::new()),
-        Arc::new(MockPartnerRepository::with_dev_partners()),
-    ));
-    let state = AppState {
-        db: sea_orm::DatabaseConnection::Disconnected,
-        event_service: service,
-        auth_service,
-        ticket_db: None,
-        search_db: None,
-    };
-
-    Router::new()
-        .merge(openapi::swagger_ui())
-        .route("/health", get(api::health_api::health_check))
-        .nest("/api/v1/events", api::event_api::routes())
-        .nest("/events", api::event_api::routes())
-        .with_state(state)
+fn get_as(uri: &str, authorization: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header(header::AUTHORIZATION, authorization)
+        .body(Body::empty())
+        .unwrap()
 }
 
-fn bearer(partner_id: Uuid) -> String {
-    format!("Bearer {}", MockTokenVerifier::token_for(partner_id))
+/// The ids of a list response, in order.
+fn ids(page: &serde_json::Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_string())
+        .collect()
 }
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
+async fn json(response: Response) -> serde_json::Value {
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn assert_json_400(response: Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert!(json(response).await["error"].is_string());
+}
+
+// ==================== Documentation ====================
 
 #[tokio::test]
 async fn test_http_openapi_spec_is_public() {
-    let app = create_test_app(
-        Arc::new(MockEventRepository::new()),
-        Arc::new(MockVenueClient::new_permissive()),
-    );
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/api-docs/openapi.json")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/api-docs/openapi.json"))
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let spec = json(response).await;
     assert!(spec["paths"]["/health"]["get"].is_object());
     assert!(spec["paths"]["/api/v1/events"]["get"].is_object());
     assert!(spec["paths"]["/api/v1/events/{id}"]["get"].is_object());
     assert_eq!(
-        spec["paths"]["/api/v1/events"]["post"]["security"][0]["bearer_auth"],
+        spec["paths"]["/api/v1/events/mine"]["get"]["security"][0]["bearer_auth"],
         serde_json::json!([])
     );
     assert_eq!(
@@ -88,10 +78,8 @@ async fn test_http_openapi_spec_is_public() {
 
 #[tokio::test]
 async fn test_http_swagger_ui_and_assets_are_public() {
-    let app = create_test_app(
-        Arc::new(MockEventRepository::new()),
-        Arc::new(MockVenueClient::new_permissive()),
-    );
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
     for (path, expected_content) in [
         ("/swagger-ui/", "Swagger UI"),
         (
@@ -101,11 +89,7 @@ async fn test_http_swagger_ui_and_assets_are_public() {
         ("/swagger-ui/swagger-ui.css", ".swagger-ui"),
         ("/swagger-ui/swagger-ui-bundle.js", "SwaggerUIBundle"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = app.clone().oneshot(get(path)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert!(
@@ -117,492 +101,531 @@ async fn test_http_swagger_ui_and_assets_are_public() {
     }
 }
 
-fn post_event_request(payload: &serde_json::Value, authorization: Option<String>) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri("/api/v1/events")
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(value) = authorization {
-        builder = builder.header(header::AUTHORIZATION, value);
-    }
-    builder
-        .body(Body::from(serde_json::to_vec(payload).unwrap()))
-        .unwrap()
-}
-
-fn valid_event_payload() -> serde_json::Value {
-    serde_json::json!({
-        "name": "Evento Autenticado",
-        "artist": "Artista",
-        "date": (Utc::now() + Duration::days(30)).to_rfc3339(),
-        "venueId": Uuid::new_v4().to_string()
-    })
-}
-
-async fn error_message(response: axum::response::Response) -> String {
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    json["error"].as_str().unwrap().to_string()
-}
-
-fn create_sample_event(id: Uuid, name: &str) -> EventResponseDto {
-    EventResponseDto {
-        id,
-        organizer_id: Uuid::new_v4(),
-        venue_id: Uuid::new_v4(),
-        name: name.to_string(),
-        description: Some("Descripción de prueba".to_string()),
-        event_type: "Concert".to_string(),
-        age_policy: "All ages".to_string(),
-        status: "Scheduled".to_string(),
-        terms: None,
-        artist: Some("Artista Test".to_string()),
-        schedules: vec![EventScheduleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now(),
-            ends_at: None,
-        }],
-        pricing_tiers: vec![EventPricingTierDto {
-            id: Uuid::new_v4(),
-            name: "General".to_string(),
-            description: None,
-            price: Decimal::new(2500, 2),
-            currency: "USD".to_string(),
-        }],
-        sales: vec![EventSaleDto {
-            id: Uuid::new_v4(),
-            starts_at: Utc::now(),
-            ends_at: None,
-        }],
-        media: vec![EventMediaDto {
-            id: Uuid::new_v4(),
-            media_type: "poster".to_string(),
-            url: "https://test.com/poster.jpg".to_string(),
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    }
-}
-
-// ==================== Tests de Endpoints GET ====================
-
-#[tokio::test]
-async fn test_http_get_event_by_id_200_ok() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let event_id = Uuid::new_v4();
-    mock_repo
-        .insert(create_sample_event(event_id, "Festival Primavera"))
-        .await;
-
-    let app = create_test_app(mock_repo, venue_client);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/events/{}", event_id))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let event: EventResponseDto = serde_json::from_slice(&body).unwrap();
-    assert_eq!(event.id, event_id);
-    assert_eq!(event.name, "Festival Primavera");
-}
-
-#[tokio::test]
-async fn test_http_get_event_by_id_404_not_found() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let app = create_test_app(mock_repo, venue_client);
-    let non_existent = Uuid::new_v4();
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/api/v1/events/{}", non_existent))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(
-        json["error"]
-            .as_str()
-            .unwrap()
-            .contains(&non_existent.to_string())
-    );
-}
+// ==================== Malformed requests (ADR-010) ====================
 
 #[tokio::test]
 async fn test_http_get_event_by_id_400_bad_uuid() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let app = create_test_app(mock_repo, venue_client);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/events/not-a-valid-uuid")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/api/v1/events/not-a-valid-uuid"))
         .await
         .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_json_400(response).await;
 }
 
 #[tokio::test]
-async fn test_http_get_events_paginated_200_ok() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    for i in 1..=5 {
-        mock_repo
-            .insert(create_sample_event(Uuid::new_v4(), &format!("Show {}", i)))
-            .await;
+async fn test_http_malformed_query_value_is_json_400() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/api/v1/events?page=abc"))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}
+
+// ==================== Public list ====================
+
+#[tokio::test]
+async fn public_list_shows_only_upcoming_published_events_soonest_first() {
+    let db = TestDb::new().await;
+    insert(&db.conn, draft(ORGANIZER_ID)).await;
+    insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    insert(&db.conn, started(ORGANIZER_ID)).await;
+    let later = insert(&db.conn, published(ORGANIZER_ID, 40)).await;
+    let sooner = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get("/api/v1/events"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ids(&page),
+        vec![sooner.id.to_string(), later.id.to_string()]
+    );
+    assert_eq!(page["total_items"], 2);
+}
+
+#[tokio::test]
+async fn status_parameter_has_no_effect_on_the_public_list() {
+    let db = TestDb::new().await;
+    insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let shown = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let app = common::app(&db.conn);
+
+    let plain = json(app.clone().oneshot(get("/api/v1/events")).await.unwrap()).await;
+    let with_status = json(
+        app.oneshot(get("/api/v1/events?status=Draft"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(with_status, plain);
+    assert_eq!(ids(&with_status), vec![shown.id.to_string()]);
+}
+
+#[tokio::test]
+async fn public_list_filters_by_venue() {
+    let db = TestDb::new().await;
+    let here = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    insert(&db.conn, published(ORGANIZER_ID, 21)).await;
+    let venue = here.venue_id.unwrap();
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get(&format!("/api/v1/events?venue_id={venue}")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ids(&page), vec![here.id.to_string()]);
+}
+
+#[tokio::test]
+async fn public_list_filters_by_organizer() {
+    let db = TestDb::new().await;
+    let other = Uuid::new_v4();
+    insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let theirs = insert(&db.conn, published(other, 21)).await;
+    insert(&db.conn, draft(other)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get(&format!("/api/v1/events?organizer_id={other}")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ids(&page), vec![theirs.id.to_string()]);
+}
+
+#[tokio::test]
+async fn malformed_filter_is_json_400() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/api/v1/events?venue_id=abc"))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}
+
+#[tokio::test]
+async fn public_item_carries_the_lowest_active_price() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    zone(&db.conn, event.id, "z-pit", Some(65000), false).await;
+    zone(&db.conn, event.id, "z-upper", Some(30000), false).await;
+    zone(&db.conn, event.id, "z-old", Some(1000), true).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get("/api/v1/events"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let item = &page["items"][0];
+    assert_eq!(item["min_price"], 30000);
+    assert_eq!(item["currency"], "USD");
+    assert_eq!(item["name"], event.name);
+    assert_eq!(item["artist"], "Headliner");
+    assert_eq!(item["venue_id"], event.venue_id.unwrap().to_string());
+    assert!(item["poster_url"].is_null());
+    assert!(item["event_starts_at"].as_str().unwrap().ends_with('Z'));
+    assert!(item["sales_window"]["starts_at"].is_string());
+    assert!(item["sales_window"]["ends_at"].is_string());
+}
+
+#[tokio::test]
+async fn list_page_runs_the_same_statements_for_1_or_15_events() {
+    let db = TestDb::new().await;
+    let statements = Arc::new(AtomicUsize::new(0));
+    let mut counted = db.conn.clone();
+    let counter = statements.clone();
+    counted.set_metric_callback(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let app = common::app(&counted);
+
+    let read = |app: axum::Router| async move {
+        let response = app
+            .oneshot(get("/api/v1/events?per_page=20"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        json(response).await
+    };
+
+    let first = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    zone(&db.conn, first.id, "z-pit", Some(1000), false).await;
+    statements.store(0, Ordering::SeqCst);
+    assert_eq!(read(app.clone()).await["total_items"], 1);
+    let with_one = statements.load(Ordering::SeqCst);
+
+    for day in 21..35 {
+        let event = insert(&db.conn, published(ORGANIZER_ID, day)).await;
+        zone(&db.conn, event.id, "z-pit", Some(1000), false).await;
     }
+    statements.store(0, Ordering::SeqCst);
+    assert_eq!(read(app).await["total_items"], 15);
+    let with_fifteen = statements.load(Ordering::SeqCst);
 
-    let app = create_test_app(mock_repo, venue_client);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/events?page=1&per_page=2")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let paginated: PaginatedEventSummaryResponse = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(paginated.page, 1);
-    assert_eq!(paginated.per_page, 2);
-    assert_eq!(paginated.total_items, 5);
-    assert_eq!(paginated.total_pages, 3);
-    assert_eq!(paginated.items.len(), 2);
+    assert!(with_one > 0);
+    assert_eq!(with_one, with_fifteen);
 }
 
 #[tokio::test]
-async fn test_http_get_events_alias_route() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    mock_repo
-        .insert(create_sample_event(Uuid::new_v4(), "Show"))
-        .await;
-
-    let app = create_test_app(mock_repo, venue_client);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/events?page=1&per_page=10")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-// ==================== Tests de Endpoints POST ====================
-
-#[tokio::test]
-async fn test_http_post_event_201_created() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let app = create_test_app(mock_repo, venue_client);
-
-    let venue_id = Uuid::new_v4();
-    let future_date = (Utc::now() + Duration::days(45)).to_rfc3339();
-
-    // Probamos usando "venueId" en camelCase
-    let payload = serde_json::json!({
-        "name": "Muse World Tour 2026",
-        "artist": "Muse",
-        "date": future_date,
-        "venueId": venue_id.to_string(),
-        "description": "Gran concierto en estadio"
-    });
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/events")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::CREATED);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let confirmation: EventConfirmationDto = serde_json::from_slice(&body).unwrap();
-
-    assert_eq!(confirmation.name, "Muse World Tour 2026");
-    assert_eq!(confirmation.artist, "Muse");
-    assert_eq!(confirmation.venue_id, venue_id);
-    assert_eq!(confirmation.status, "Scheduled");
-    assert_eq!(confirmation.message, "Event created successfully");
-}
-
-#[tokio::test]
-async fn test_http_post_event_alias_route() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let app = create_test_app(mock_repo, venue_client);
-
-    let venue_id = Uuid::new_v4();
-    let future_date = (Utc::now() + Duration::days(20)).to_rfc3339();
-
-    let payload = serde_json::json!({
-        "name": "Indie Festival",
-        "artist": "Indie Band",
-        "date": future_date,
-        "venue_id": venue_id.to_string()
-    });
-
-    // Petición a la ruta alias /events
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/events")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn test_http_post_event_past_date_400() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let venue_client = Arc::new(MockVenueClient::new_permissive());
-    let app = create_test_app(mock_repo, venue_client);
-
-    let past_date = (Utc::now() - Duration::days(5)).to_rfc3339();
-
-    let payload = serde_json::json!({
-        "name": "Evento con fecha pasada",
-        "artist": "Artista",
-        "date": past_date,
-        "venueId": Uuid::new_v4().to_string()
-    });
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/events")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(
-        json["error"]
-            .as_str()
-            .unwrap()
-            .contains("valid future calendar date")
-    );
-}
-
-#[tokio::test]
-async fn test_http_post_event_venue_not_found_422() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let mut allowed_venues = HashSet::new();
-    let registered_venue = Uuid::new_v4();
-    allowed_venues.insert(registered_venue);
-
-    let venue_client = Arc::new(MockVenueClient::new_with_venues(allowed_venues));
-    let app = create_test_app(mock_repo, venue_client);
-
-    let unknown_venue = Uuid::new_v4();
-    let future_date = (Utc::now() + Duration::days(10)).to_rfc3339();
-
-    let payload = serde_json::json!({
-        "name": "Concierto en Recinto Desconocido",
-        "artist": "Artista",
-        "date": future_date,
-        "venueId": unknown_venue.to_string()
-    });
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/events")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, bearer(DEV_ORGANIZER_ID))
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(
-        json["error"]
-            .as_str()
-            .unwrap()
-            .contains("Venue does not exist or is invalid")
-    );
-}
-
-// ==================== Tests de Autenticación y Rol (POST /events) ====================
-
-#[tokio::test]
-async fn test_http_post_event_without_token_401() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
-
-    let response = app
-        .oneshot(post_event_request(&valid_event_payload(), None))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        error_message(response)
+async fn second_page_has_the_paginated_envelope() {
+    let db = TestDb::new().await;
+    for day in [20, 21, 22] {
+        insert(&db.conn, published(ORGANIZER_ID, day)).await;
+    }
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get("/api/v1/events?page=2&per_page=2"))
             .await
-            .contains("Missing bearer token")
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["page"], 2);
+    assert_eq!(page["per_page"], 2);
+    assert_eq!(page["total_items"], 3);
+    assert_eq!(page["total_pages"], 2);
+}
+
+#[tokio::test]
+async fn get_events_alias_route_serves_the_list() {
+    let db = TestDb::new().await;
+    insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let page = json(common::app(&db.conn).oneshot(get("/events")).await.unwrap()).await;
+    assert_eq!(page["total_items"], 1);
+}
+
+// ==================== One event ====================
+
+#[tokio::test]
+async fn published_event_is_readable_without_a_token() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let response = common::app(&db.conn)
+        .oneshot(get(&format!("/api/v1/events/{}", event.id)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["id"], event.id.to_string());
+}
+
+#[tokio::test]
+async fn published_event_stays_readable_after_the_show_starts() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, started(ORGANIZER_ID)).await;
+    let response = common::app(&db.conn)
+        .oneshot(get(&format!("/api/v1/events/{}", event.id)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn owner_reads_its_draft() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let response = common::app(&db.conn)
+        .oneshot(get_as(
+            &format!("/api/v1/events/{}", event.id),
+            &organizer_bearer(ORGANIZER_ID),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["status"], "Draft");
+}
+
+#[tokio::test]
+async fn others_get_404_on_an_unpublished_event() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    for event in [draft(ORGANIZER_ID), scheduled(ORGANIZER_ID)] {
+        let event = insert(&db.conn, event).await;
+        let uri = format!("/api/v1/events/{}", event.id);
+        let not_found = format!("Event with ID {} not found", event.id);
+
+        let anonymous = app.clone().oneshot(get(&uri)).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json(anonymous).await["error"], not_found);
+
+        for authorization in [
+            bearer("not-a-jwt"),
+            organizer_bearer(Uuid::new_v4()),
+            // The owner's subject, but not an organizer token.
+            bearer(&token_with_role(ORGANIZER_ID, "VENUE_OWNER")),
+            venue_owner_bearer(),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get_as(&uri, &authorization))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{authorization}");
+            assert_eq!(json(response).await["error"], not_found, "{authorization}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_id_is_404() {
+    let db = TestDb::new().await;
+    let id = Uuid::new_v4();
+    let response = common::app(&db.conn)
+        .oneshot(get_as(
+            &format!("/api/v1/events/{id}"),
+            &organizer_bearer(ORGANIZER_ID),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        json(response).await["error"],
+        format!("Event with ID {id} not found")
     );
 }
 
 #[tokio::test]
-async fn test_http_post_event_non_bearer_scheme_401() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
+async fn published_event_object_has_every_contract_field() {
+    let db = TestDb::new().await;
+    let mut event = published(ORGANIZER_ID, 20);
+    event.tour = Some("World Tour".to_string());
+    event.support_acts = vec!["Opener One".to_string(), "Opener Two".to_string()];
+    event.description = Some("One night only.".to_string());
+    event.poster_url = Some("https://cdn.example.com/poster.jpg".to_string());
+    event.doors_open_at = event
+        .event_starts_at
+        .map(|t| t - chrono::Duration::hours(2));
+    let event = insert(&db.conn, event).await;
+    zone(&db.conn, event.id, "z-upper", Some(30000), false).await;
+    zone(&db.conn, event.id, "z-pit", Some(65000), false).await;
 
-    let response = app
-        .oneshot(post_event_request(
-            &valid_event_payload(),
-            Some("Basic dXN1YXJpbzpwYXNzd29yZA==".to_string()),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        error_message(response)
+    let body = json(
+        common::app(&db.conn)
+            .oneshot(get(&format!("/api/v1/events/{}", event.id)))
             .await
-            .contains("Missing bearer token")
-    );
-}
+            .unwrap(),
+    )
+    .await;
 
-#[tokio::test]
-async fn test_http_post_event_invalid_token_401() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
-
-    let response = app
-        .oneshot(post_event_request(
-            &valid_event_payload(),
-            Some("Bearer no-es-un-token-valido".to_string()),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(error_message(response).await.contains("Invalid token"));
-}
-
-#[tokio::test]
-async fn test_http_post_event_unknown_partner_401() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
-
-    let response = app
-        .oneshot(post_event_request(
-            &valid_event_payload(),
-            Some(bearer(Uuid::new_v4())),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(error_message(response).await.contains("Partner not found"));
-}
-
-#[tokio::test]
-async fn test_http_post_event_venue_owner_403() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(mock_repo, Arc::new(MockVenueClient::new_permissive()));
-
-    let response = app
-        .oneshot(post_event_request(
-            &valid_event_payload(),
-            Some(bearer(DEV_VENUE_OWNER_ID)),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(error_message(response).await.contains("Only organizers"));
-}
-
-#[tokio::test]
-async fn test_http_post_event_ignores_body_organizer_id() {
-    let mock_repo = Arc::new(MockEventRepository::new());
-    let app = create_test_app(
-        mock_repo.clone(),
-        Arc::new(MockVenueClient::new_permissive()),
-    );
-
-    // Un organizer_id enviado en el body nunca se usa para atribuir el evento (VE-06)
-    let mut payload = valid_event_payload();
-    payload["organizer_id"] = serde_json::json!(Uuid::new_v4().to_string());
-    payload["organizerId"] = serde_json::json!(Uuid::new_v4().to_string());
-
-    let response = app
-        .oneshot(post_event_request(&payload, Some(bearer(DEV_ORGANIZER_ID))))
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::CREATED);
-
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let confirmation: EventConfirmationDto = serde_json::from_slice(&body).unwrap();
-
-    use eventManagement_api::repository::EventRepository;
-    let stored = mock_repo
-        .find_by_id(confirmation.id)
-        .await
+    let mut keys: Vec<&str> = body
+        .as_object()
         .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "artist",
+            "created_at",
+            "currency",
+            "description",
+            "doors_open_at",
+            "event_starts_at",
+            "id",
+            "name",
+            "organizer_id",
+            "poster_url",
+            "published_at",
+            "sales_window",
+            "status",
+            "support_acts",
+            "tour",
+            "updated_at",
+            "venue_id",
+            "venue_map_version",
+            "version",
+            "zones",
+        ]
+    );
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["status"], "Scheduled");
+    assert_eq!(body["organizer_id"], ORGANIZER_ID.to_string());
+    assert_eq!(
+        body["support_acts"],
+        serde_json::json!(["Opener One", "Opener Two"])
+    );
+    assert_eq!(body["venue_map_version"], 1);
+    assert_eq!(body["currency"], "USD");
+    assert_eq!(
+        body["zones"],
+        serde_json::json!([
+            {"venue_zone_id": "z-pit", "name": "Zone z-pit", "price": 65000},
+            {"venue_zone_id": "z-upper", "name": "Zone z-upper", "price": 30000},
+        ])
+    );
+    let starts = event.sale_starts_at.unwrap();
+    assert_eq!(
+        body["sales_window"]["starts_at"],
+        serde_json::to_value(starts).unwrap()
+    );
+    for field in [
+        "event_starts_at",
+        "doors_open_at",
+        "published_at",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(body[field].as_str().unwrap().ends_with('Z'), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn draft_object_has_nulls_and_empty_arrays() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let body = json(
+        common::app(&db.conn)
+            .oneshot(get_as(
+                &format!("/api/v1/events/{}", event.id),
+                &organizer_bearer(ORGANIZER_ID),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    for field in [
+        "artist",
+        "venue_id",
+        "venue_map_version",
+        "event_starts_at",
+        "sales_window",
+        "published_at",
+    ] {
+        assert!(body[field].is_null(), "{field}");
+    }
+    assert_eq!(body["support_acts"], serde_json::json!([]));
+    assert_eq!(body["zones"], serde_json::json!([]));
+    assert_eq!(body["status"], "Draft");
+    assert_eq!(body["version"], 1);
+}
+
+#[tokio::test]
+async fn soft_deleted_zones_are_hidden() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    zone(&db.conn, event.id, "z-pit", Some(65000), false).await;
+    zone(&db.conn, event.id, "z-gone", Some(1000), true).await;
+    let body = json(
+        common::app(&db.conn)
+            .oneshot(get(&format!("/api/v1/events/{}", event.id)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let zone_ids: Vec<&str> = body["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|zone| zone["venue_zone_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(zone_ids, vec!["z-pit"]);
+}
+
+// ==================== Organizer's own list ====================
+
+#[tokio::test]
+async fn mine_lists_own_events_in_any_state_most_recently_updated_first() {
+    let db = TestDb::new().await;
+    let now = common::fixtures::now();
+    let mut oldest = draft(ORGANIZER_ID);
+    oldest.updated_at = now - chrono::Duration::hours(3);
+    let mut middle = scheduled(ORGANIZER_ID);
+    middle.updated_at = now - chrono::Duration::hours(2);
+    let mut newest = published(ORGANIZER_ID, 20);
+    newest.updated_at = now - chrono::Duration::hours(1);
+    let oldest = insert(&db.conn, oldest).await;
+    let middle = insert(&db.conn, middle).await;
+    let newest = insert(&db.conn, newest).await;
+    insert(&db.conn, draft(Uuid::new_v4())).await;
+    insert(&db.conn, published(Uuid::new_v4(), 21)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get_as(
+                "/api/v1/events/mine",
+                &organizer_bearer(ORGANIZER_ID),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        ids(&page),
+        vec![
+            newest.id.to_string(),
+            middle.id.to_string(),
+            oldest.id.to_string()
+        ]
+    );
+    assert_eq!(page["total_items"], 3);
+
+    let mut keys: Vec<&str> = page["items"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "artist",
+            "event_starts_at",
+            "id",
+            "name",
+            "poster_url",
+            "published_at",
+            "sales_window",
+            "status",
+            "updated_at",
+            "venue_id",
+            "version",
+        ]
+    );
+    assert!(page["items"][2]["sales_window"].is_null());
+    assert!(page["items"][1]["published_at"].is_null());
+}
+
+#[tokio::test]
+async fn mine_filters_by_status() {
+    let db = TestDb::new().await;
+    let only_draft = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    insert(&db.conn, scheduled(ORGANIZER_ID)).await;
+    insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+
+    let page = json(
+        common::app(&db.conn)
+            .oneshot(get_as(
+                "/api/v1/events/mine?status=Draft",
+                &organizer_bearer(ORGANIZER_ID),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ids(&page), vec![only_draft.id.to_string()]);
+}
+
+#[tokio::test]
+async fn mine_with_an_unknown_status_is_json_400() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get_as(
+            "/api/v1/events/mine?status=Published",
+            &organizer_bearer(ORGANIZER_ID),
+        ))
+        .await
         .unwrap();
-    assert_eq!(stored.organizer_id, DEV_ORGANIZER_ID);
+    assert_json_400(response).await;
 }
