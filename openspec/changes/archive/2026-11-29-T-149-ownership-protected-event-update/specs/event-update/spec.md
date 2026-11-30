@@ -7,15 +7,19 @@ Define ownership-protected partial updates for existing events via `PATCH /api/v
 ## ADDED Requirements
 
 ### Requirement: Authenticate and authorize owning organizer
-Only an authenticated partner with the `Organizer` role who owns the target event (`event.organizer_id == partner.id`) SHALL be permitted to update it. Missing, malformed, or unknown tokens MUST fail with `401 Unauthorized`. Non-organizer roles and organizers who do not own the event MUST fail with `403 Forbidden`. Missing event IDs MUST fail with `404 Not Found`.
+Only an authenticated partner with the `Organizer` role who owns the target event (`event.organizer_id == partner.id`) SHALL be permitted to update it. Missing, malformed, or rejected tokens MUST fail with `401 Unauthorized`. Non-organizer roles MUST fail with `403 Forbidden`. Missing event IDs and events owned by another organizer MUST fail with `404 Not Found` (ADR-007, amended by T-194).
 
 #### Scenario: Missing or invalid authentication token
 - **WHEN** `PATCH /api/v1/events/{id}` is called without a bearer token or with an invalid/unknown token
 - **THEN** the response status is `401 Unauthorized` and no event is modified
 
-#### Scenario: Non-organizer or non-owning organizer attempts update
-- **WHEN** a `VenueOwner` or an organizer whose `id` differs from `event.organizer_id` calls `PATCH /api/v1/events/{id}`
+#### Scenario: Non-organizer attempts update
+- **WHEN** a `VenueOwner` calls `PATCH /api/v1/events/{id}`
 - **THEN** the response status is `403 Forbidden` and the persisted event remains unchanged
+
+#### Scenario: Non-owning organizer attempts update
+- **WHEN** an organizer whose `id` differs from `event.organizer_id` calls `PATCH /api/v1/events/{id}`
+- **THEN** the response status is `404 Not Found` and the persisted event remains unchanged
 
 #### Scenario: Target event does not exist
 - **WHEN** an authenticated organizer calls `PATCH /api/v1/events/{id}` for a nonexistent event UUID

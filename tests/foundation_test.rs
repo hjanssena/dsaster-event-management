@@ -1,4 +1,5 @@
-//! Tests for the TMP01 foundation: test harness, database sessions and request timeout.
+//! Tests for the TMP01 foundation: test harness, database sessions, request timeout
+//! and JSON request bodies.
 
 mod common;
 
@@ -474,4 +475,84 @@ async fn venue_service_call_stops_at_the_configured_timeout() {
         "stopped after {elapsed:?}"
     );
     server.abort();
+}
+
+// ==================== JSON bodies (ADR-010) ====================
+//
+// No event endpoint takes a JSON body until event authoring exists, so these run
+// through a test-only route that uses the same `ApiJson` extractor and middleware.
+
+#[derive(serde::Deserialize)]
+struct NamedBody {
+    #[allow(dead_code)]
+    name: String,
+}
+
+fn json_body_router() -> Router {
+    use eventManagement_api::api::extract::ApiJson;
+    guarded(Router::new().route(
+        "/body",
+        axum::routing::post(|ApiJson(_body): ApiJson<NamedBody>| async { "ok" }),
+    ))
+}
+
+fn body_request(body: &str, content_type: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method("POST").uri("/body");
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn assert_json_400(response: Response) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["error"].is_string());
+}
+
+#[tokio::test]
+async fn valid_json_body_is_accepted() {
+    let response = json_body_router()
+        .oneshot(body_request(r#"{"name":"ok"}"#, Some("application/json")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn invalid_json_body_is_json_400() {
+    let response = json_body_router()
+        .oneshot(body_request("{not json", Some("application/json")))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}
+
+#[tokio::test]
+async fn wrong_type_in_body_is_json_400() {
+    let response = json_body_router()
+        .oneshot(body_request(r#"{"name":42}"#, Some("application/json")))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}
+
+#[tokio::test]
+async fn missing_required_field_is_json_400() {
+    let response = json_body_router()
+        .oneshot(body_request("{}", Some("application/json")))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
+}
+
+#[tokio::test]
+async fn missing_content_type_is_json_400() {
+    let response = json_body_router()
+        .oneshot(body_request(r#"{"name":"ok"}"#, None))
+        .await
+        .unwrap();
+    assert_json_400(response).await;
 }

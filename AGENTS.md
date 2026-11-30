@@ -20,7 +20,7 @@ Strict layered architecture. Each layer only calls the one below it.
 
 ```text
 src/
-├── main.rs        # Wiring: config, DB, migrations, mock/real selection, api::build_router
+├── main.rs        # Wiring: config, DB, migrations, token verifier, api::build_router
 ├── lib.rs         # AppState and module exports
 ├── config.rs      # AppConfig::from_env(), the only place that reads env vars
 ├── db.rs          # db::connect: pool acquire timeout, UTC sessions, statement_timeout
@@ -30,8 +30,8 @@ src/
 │   ├── extract.rs # ApiJson/ApiPath/ApiQuery: every rejection is a JSON 400 (ADR-010)
 │   └── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
 ├── service/       # Business rules and validation. No HTTP types.
-├── repository/    # Data access behind traits (SeaORM impl + Mock impl)
-├── model/         # SeaORM entities and dtos.rs (request/response payloads)
+├── repository/    # Data access behind the EventRepository trait (SeaORM only, ADR-011)
+├── model/         # SeaORM entities (event, event_pricing_tier) and dtos.rs (contract payloads)
 ├── core/error.rs  # AppError → HTTP status + {"error": "..."} body
 ├── migration/     # SeaORM migrations, registered in migration/mod.rs
 ├── bin/generate_openapi.rs  # Writes openapi.yml
@@ -52,7 +52,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 | Regenerate the API contract | `cargo run --bin generate_openapi` |
 | Print a local organizer token | `cargo run --bin dev_token` (`--sub <uuid>`, `--role <role>`) |
 
-`cargo lint` is an alias in `.cargo/config.toml` for `clippy --locked --all-targets -- -D warnings`: any warning fails. Tests need PostgreSQL (`docker compose up -d event-db`) and, for the outbox relay, Kafka (ADR-011). Today's tests still run on in-memory mocks until each area is rewritten.
+`cargo lint` is an alias in `.cargo/config.toml` for `clippy --locked --all-targets -- -D warnings`: any warning fails. Tests need PostgreSQL (`docker compose up -d event-db`) and, for the outbox relay, Kafka (ADR-011).
 
 A task is done only when the format check, `cargo lint` and `cargo test` all pass. CI (`.github/workflows/validation.yml`) runs the same commands on every PR to `main` and `testing`.
 
@@ -62,9 +62,9 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 |---|---|---|---|
 | `DATABASE_URL` | required | Implemented | Postgres connection |
 | `SERVER_ADDR` | `0.0.0.0:3000` | Implemented | Bind address |
-| `MOCK_VENUE_SERVICE` | `true` | Implemented | `MockVenueClient` instead of calling Venue Service. The only mock left (ADR-011), until Venue Service exposes zones |
-| `VENUE_SERVICE_URL` | `http://localhost:3001` | Implemented | Venue Service base URL |
-| `VENUE_SERVICE_TOKEN` | unset | Implemented | Bearer token sent to Venue Service on `GET /venues/{id}`; unset or blank sends none (never commit a real one) |
+| `MOCK_VENUE_SERVICE` | `true` | Read, not used yet (ADR-011) | `MockVenueClient` instead of calling Venue Service. The only mock left. Unwired until zones are priced from Venue Service (C2) |
+| `VENUE_SERVICE_URL` | `http://localhost:3001` | Read, not used yet (C2) | Venue Service base URL |
+| `VENUE_SERVICE_TOKEN` | unset | Read, not used yet (C2) | Bearer token sent to Venue Service on `GET /venues/{id}`; unset or blank sends none (never commit a real one) |
 | `JWT_SECRET` | required | Implemented (ADR-007) | `HS256` secret for local JWT verification, in every environment including local and tests. Shared with Auth Service in shared environments (never commit a real one) |
 | `TEST_DATABASE_URL` | required by tests | Planned (ADR-011) | Postgres server the tests create their databases on. Tests only, not read by `src/config.rs` |
 | `EVENT_VISIBILITY_LEAD_DAYS` | `10` | Read, not used yet (ADR-006) | Days before `sale_starts_at` when an event is published (C6) |
@@ -78,7 +78,7 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Read, not used yet (ADR-006) | Topic for `EventPublished` and `EventUpdated` (C6) |
 | `HTTP_REQUEST_TIMEOUT_MS` | `10000` | Implemented | Total time for one incoming HTTP request |
 | `HTTP_RETRY_AFTER_SECONDS` | `2` | Implemented | `Retry-After` on a `503` when no better value is known |
-| `VENUE_SERVICE_TIMEOUT_MS` | `2000` | Implemented | Per-attempt timeout calling Venue Service |
+| `VENUE_SERVICE_TIMEOUT_MS` | `2000` | Read, not used yet (ADR-008) | Per-attempt timeout calling Venue Service |
 | `RETRY_MAX_ATTEMPTS` | `3` | Read, not used yet (ADR-008) | Total attempts per outgoing call, including the first |
 | `RETRY_BASE_DELAY_MS` | `100` | Read, not used yet (ADR-008) | Base delay for exponential backoff with full jitter |
 | `RETRY_MAX_DELAY_MS` | `2000` | Read, not used yet (ADR-008) | Longest wait between retry attempts |
@@ -92,10 +92,10 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 
 ## Code conventions
 
-- **Dependencies are traits.** Services take `Arc<dyn Trait>` for services outside Event Service (`VenueClient`, `TokenVerifier`, the Kafka producer). No new `Mock*` implementations (ADR-011): tests run against real Postgres, real tokens and real Kafka. The only mock kept is `MockVenueClient`, until Venue Service exposes zones. Today's `MockEventRepository` is removed when its area is rewritten (#195). `TokenVerifier` has only the real `Hs256TokenVerifier`.
+- **Dependencies are traits.** Services take `Arc<dyn Trait>` for services outside Event Service (`VenueClient`, `TokenVerifier`, the Kafka producer). No new `Mock*` implementations (ADR-011): tests run against real Postgres, real tokens and real Kafka. The only mock kept is `MockVenueClient`, until Venue Service exposes zones. `EventRepository` has only its SeaORM implementation and `TokenVerifier` only the real `Hs256TokenVerifier`.
 - **Errors.** Return `AppError` from services and handlers. Use the variant that matches the status code (`BadRequest` 400 for malformed requests, server-owned fields or missing `Idempotency-Key`; `Unauthorized` 401; `Forbidden` 403; `NotFound` 404; `Conflict` 409 for event locked; `UnprocessableEntity` 422 for domain rule violations; `ServiceUnavailable` 503 for timeouts or unavailable dependencies; leave its `Retry-After` empty unless you know a better value, such as an open breaker's remaining time, and the timeout middleware adds `HTTP_RETRY_AFTER_SECONDS`). Never put database or internal error details in a response; `DatabaseError` and `InternalServerError` already log them and return a generic message.
 - **Request extractors** (ADR-010). Handlers take `ApiJson`, `ApiPath` and `ApiQuery` from `src/api/extract.rs`, never Axum's `Json`, `Path` or `Query`, so every rejection is a JSON `400`. Request times are `RequestTime` strings parsed in the service: no offset gets `422`, and anything else that is not RFC 3339 gets `400`.
-- **Validation** lives in the service layer, not in handlers. Clamp pagination (`page >= 1`, `per_page` between `1` and `EVENTS_PAGE_SIZE_MAX`, defaulting to `EVENTS_PAGE_SIZE_DEFAULT`) the way `EventService::get_events` does.
+- **Validation** lives in the service layer, not in handlers. Clamp pagination (`page >= 1`, `per_page` between `1` and `EVENTS_PAGE_SIZE_MAX`, defaulting to `EVENTS_PAGE_SIZE_DEFAULT`) the way `EventService::page_and_size` does.
 - **Auth.** Protected endpoints take the `Authenticated` extractor from `src/api/auth.rs` (`401` for a missing or rejected token) and pass its `Identity` to the service, which checks the role (`identity.is_organizer()`, `ORGANIZER` without case, else `403`) and ownership (another organizer's event is `404`). Public endpoints take `MaybeAuthenticated`, which treats a missing or invalid token as anonymous and never fails; only the owner can read an unpublished event. Per ADR-007, Auth Service issues `HS256` JWTs (`sub`, `role`, `iat`, `exp`) verified locally by `Hs256TokenVerifier` with `JWT_SECRET` (no runtime call to Auth Service, no user lookup). There are no mock tokens in any environment; locally, `cargo run --bin dev_token` prints a token signed with your `JWT_SECRET`.
 - **Never trust the client.** Identity, role and ownership come only from the token the service verifies, never from a body, query or header field. Fields the server owns (`id`, `organizer_id`, `status`, `version`, `published_at`, `created_at`, `updated_at`, zone `name`) are rejected with 400 if a request sends them. Time checks use the server or database clock. See ADR-007 in `docs/event-propagation/adrs-event-propagation.md`.
 - **No hardcoded days, durations or limits.** Every one is an environment variable read in `src/config.rs`, with its unit in the name (`_DAYS`, `_SECONDS`, `_MS`). Add it to ADR-006, `.env.example` and the table above. Domain rules (price > 0, date order) stay in code.
@@ -121,9 +121,10 @@ Swagger UI is served at `/swagger-ui` and the JSON at `/api-docs/openapi.json`.
 - In a test, `let db = common::db::TestDb::new().await;` (add `mod common;` to the test file) gives a database of its own with every migration applied, at `db.conn`. It is dropped when `db` goes out of scope, also when the test fails. The harness builds a template database `event_test_tpl_<hash>` once per migration set; leftover databases are named `event_test_*` and can be dropped by hand.
 - Protected endpoints get real `HS256` tokens signed with `TEST_JWT_SECRET` by `tests/common/auth.rs` (`organizer_bearer`, `token_with_role`, `venue_owner_bearer`), and the test router verifies them with `common::auth::verifier()`. `rejected_tokens()` lists every token that must get `401` (expired, wrong secret, `HS512`, `alg: none`, missing claims, non-UUID `sub`, not a JWT, mock token). Authentication tests go in `tests/auth_test.rs`.
 - Time comes from real clocks: set times relative to now, and write a past `sale_starts_at` straight into the database to test a locked event.
-- API tests go in `tests/event_api_test.rs`. Build the router with `create_test_app` and the real repository, then send requests with `tower::ServiceExt::oneshot`.
-- Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database.
-- Today's tests still use the in-memory mocks; they move to the database as each area is rewritten.
+- API tests go in `tests/event_api_test.rs`. Build the real router on the test database with `common::app(&db.conn)` (or `common::app_with` for other page sizes), then send requests with `tower::ServiceExt::oneshot`.
+- Store test data with `tests/common/fixtures.rs`: `draft`, `scheduled`, `published(organizer, days_ahead)` and `started` build valid events, `insert` writes one, and `zone` writes a zone price (optionally soft-deleted). Change fields on the returned model for other states.
+- Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database. Schema guarantees (checks, unique indexes, the migration round trip) go in `tests/storage_test.rs`.
+- There is no in-memory repository: every event test runs on PostgreSQL.
 - Every new behavior and every error status code an endpoint can return needs a test.
 
 ## Branches, commits and PRs

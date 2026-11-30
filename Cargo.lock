@@ -698,7 +698,6 @@ dependencies = [
  "dotenvy",
  "jsonwebtoken",
  "reqwest",
- "rust_decimal",
  "sea-orm",
  "sea-orm-migration",
  "serde",
