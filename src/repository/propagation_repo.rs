@@ -1,14 +1,35 @@
 //! Data access of the background propagation work: the scheduled publish job
-//! (ADR-003) and the purge of expired `Idempotency-Key` records (ADR-008).
+//! (ADR-003), the purge of expired `Idempotency-Key` records (ADR-008), and the
+//! outbox relay under its advisory lock (ADR-009).
 
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait, sea_query::Expr,
 };
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::core::error::AppError;
 use crate::model::{event, outbox};
 use crate::repository::event_repo::{active_zones, write_outbox};
+use crate::service::event_publisher::EventPublisher;
+
+/// The advisory lock id the outbox relay holds for one run (ADR-009). An
+/// identifier, not a limit: "OUTBOX" in ASCII.
+pub const RELAY_LOCK_ID: i64 = 0x4f55_5442_4f58;
+
+/// What one relay run did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayRun {
+    /// Another instance held the relay lock: nothing was read.
+    pub locked_out: bool,
+    /// Unsent rows read.
+    pub read: usize,
+    /// Rows Kafka acknowledged and that are now marked sent.
+    pub sent: usize,
+    /// A row was not acknowledged; the batch stopped there.
+    pub failed: bool,
+}
 
 /// The publish job's and the relay's queries on the service's database.
 #[derive(Clone)]
@@ -76,5 +97,71 @@ impl PropagationRepository {
             ))
             .await?;
         Ok(result.rows_affected())
+    }
+
+    /// One relay run in one transaction (ADR-009): take the relay lock or do
+    /// nothing; send up to `batch_size` unsent rows in `id` order, stopping at the
+    /// first failure; mark the acknowledged rows sent; commit.
+    pub async fn relay_batch(
+        &self,
+        batch_size: u32,
+        publisher: &dyn EventPublisher,
+    ) -> Result<RelayRun, AppError> {
+        let txn = self.db.begin().await?;
+        let locked: bool = txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT pg_try_advisory_xact_lock($1) AS locked",
+                [RELAY_LOCK_ID.into()],
+            ))
+            .await?
+            .map(|row| row.try_get("", "locked"))
+            .transpose()?
+            .unwrap_or(false);
+        if !locked {
+            txn.rollback().await?;
+            return Ok(RelayRun {
+                locked_out: true,
+                ..RelayRun::default()
+            });
+        }
+
+        let rows = outbox::Entity::find()
+            .filter(outbox::Column::SentAt.is_null())
+            .order_by_asc(outbox::Column::Id)
+            .limit(u64::from(batch_size))
+            .all(&txn)
+            .await?;
+        let mut run = RelayRun {
+            read: rows.len(),
+            ..RelayRun::default()
+        };
+        let mut acknowledged = Vec::with_capacity(rows.len());
+        for row in rows {
+            let payload = serde_json::to_vec(&row.payload)
+                .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+            match publisher.publish(&row.event_id.to_string(), &payload).await {
+                Ok(()) => acknowledged.push(row.id),
+                Err(err) => {
+                    warn!(
+                        "Outbox row {} (event {}) not sent: {err}",
+                        row.id, row.event_id
+                    );
+                    run.failed = true;
+                    break;
+                }
+            }
+        }
+
+        run.sent = acknowledged.len();
+        if !acknowledged.is_empty() {
+            outbox::Entity::update_many()
+                .col_expr(outbox::Column::SentAt, Expr::current_timestamp().into())
+                .filter(outbox::Column::Id.is_in(acknowledged))
+                .exec(&txn)
+                .await?;
+        }
+        txn.commit().await?;
+        Ok(run)
     }
 }

@@ -29,7 +29,7 @@ Each task is one commit, in the message given. Each task's tests must pass befor
 
 ## 3. Outbox relay
 
-- [ ] 3.1 Add `relay_batch` with the advisory lock to `PropagationRepository`, and `src/service/outbox_relay.rs` with `Backoff` and `spawn` (design §2, §3). Spawn the relay in `main.rs`.
+- [x] 3.1 Add `relay_batch` with the advisory lock to `PropagationRepository`, and `src/service/outbox_relay.rs` with `Backoff` and `spawn` (design §2, §3). Spawn the relay in `main.rs`.
   - Verify with unit tests for `Backoff` ("Repeated failures": 2000, 4000, 5000, 5000, then 1000).
   - Verify with `tests/outbox_relay_test.rs`, one test per `outbox-relay` scenario:
     - one published event

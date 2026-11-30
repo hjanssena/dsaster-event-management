@@ -6,4 +6,4 @@ pub use event_repo::{
     NewEvent, Page, PublishedFilter, SeaOrmEventRepository, VenueWrites, ZoneInsert, ZoneSummary,
     ZoneUpdate,
 };
-pub use propagation_repo::PropagationRepository;
+pub use propagation_repo::{PropagationRepository, RELAY_LOCK_ID, RelayRun};
