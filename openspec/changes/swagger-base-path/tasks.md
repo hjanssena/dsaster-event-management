@@ -6,11 +6,11 @@
 
 ## 2. Swagger UI behind the base path
 
-- [ ] 2.1 Build Swagger UI from the base path in `src/openapi.rs` (spec URL in the UI config, `servers` on the served spec, redirect `Location` rewritten) and pass `http.public_base_path` from `api::build_router`; add `common::app_with_base_path`. Verify with tests in `tests/event_api_test.rs` for every api-docs scenario (spec and UI public with and without the base path, initializer URL, `servers` present and absent, redirect with and without the base path, `ApiDoc::openapi()` has no servers), and that `cargo run --bin generate_openapi` leaves `openapi.yml` unchanged (`git diff --exit-code openapi.yml`). Commit: `fix(GH-48): serve Swagger UI under PUBLIC_BASE_PATH`
+- [x] 2.1 Build Swagger UI from the base path in `src/openapi.rs` (spec URL in the UI config, `servers` on the served spec, redirect `Location` rewritten) and pass `http.public_base_path` from `api::build_router`; add `common::app_with_base_path`. Verify with tests in `tests/event_api_test.rs` for every api-docs scenario (spec and UI public with and without the base path, initializer URL, `servers` present and absent, redirect with and without the base path, `ApiDoc::openapi()` has no servers), and that `cargo run --bin generate_openapi` leaves `openapi.yml` unchanged (`git diff --exit-code openapi.yml`). Commit: `fix(GH-48): serve Swagger UI under PUBLIC_BASE_PATH`
 
 ## 3. Verification
 
-- [ ] 3.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test`; all pass. Commit (only if formatting or lint fixes were needed): `style(GH-48): format and lint`
+- [x] 3.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test`; all pass. Commit (only if formatting or lint fixes were needed): `style(GH-48): format and lint`
 
 ## Workflow follow-up
 

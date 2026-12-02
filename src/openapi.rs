@@ -1,10 +1,50 @@
+use axum::Router;
+use axum::http::{HeaderValue, header};
+use axum::response::Response;
+use utoipa::openapi::Server;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
-use utoipa_swagger_ui::SwaggerUi;
+use utoipa_swagger_ui::{Config, SwaggerUi};
 
-/// Serves Swagger UI and the same generated specification used by generate_openapi.
-pub fn swagger_ui() -> SwaggerUi {
-    SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi())
+/// Swagger UI at `/swagger-ui/` and the generated specification at
+/// `/api-docs/openapi.json`.
+///
+/// `base_path` (`PUBLIC_BASE_PATH`, empty for none) is the prefix a gateway
+/// serves the service under and strips before forwarding. Routes stay
+/// unprefixed; only the URLs handed to the browser carry it: the spec URL in
+/// the Swagger UI config, the served spec's `servers` (so "Try it out" goes
+/// through the gateway) and the `/swagger-ui` redirect. `generate_openapi`
+/// uses `ApiDoc::openapi()` directly, so `openapi.yml` has no `servers`.
+pub fn swagger_ui<S>(base_path: &str) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let mut spec = ApiDoc::openapi();
+    if !base_path.is_empty() {
+        spec.servers = Some(vec![Server::new(base_path)]);
+    }
+    let ui = SwaggerUi::new("/swagger-ui")
+        .url("/api-docs/openapi.json", spec)
+        .config(Config::from(format!("{base_path}/api-docs/openapi.json")));
+
+    // The library redirects `/swagger-ui` to the absolute `/swagger-ui/` and
+    // owns that route, so its Location is rewritten to keep the prefix.
+    let location = HeaderValue::from_str(&format!("{base_path}/swagger-ui/")).ok();
+    Router::from(ui).layer(axum::middleware::map_response(
+        move |mut response: Response| {
+            let location = location.clone();
+            async move {
+                let is_ui_redirect = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .is_some_and(|value| value == "/swagger-ui/");
+                if let (true, Some(location)) = (is_ui_redirect, location) {
+                    response.headers_mut().insert(header::LOCATION, location);
+                }
+                response
+            }
+        },
+    ))
 }
 
 #[derive(OpenApi)]

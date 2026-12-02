@@ -108,6 +108,19 @@ pub fn app_with(conn: &DatabaseConnection, pagination: PaginationConfig) -> Rout
     )
 }
 
+/// The real router behind a gateway that serves it under `base_path`
+/// (`PUBLIC_BASE_PATH`) and strips that prefix.
+pub fn app_with_base_path(conn: &DatabaseConnection, base_path: &str) -> Router {
+    api::build_router(
+        state_with(conn.clone(), PAGINATION),
+        &HttpConfig {
+            request_timeout: std::time::Duration::from_secs(10),
+            retry_after_seconds: 2,
+            public_base_path: base_path.to_string(),
+        },
+    )
+}
+
 /// Sends `request` through `app` and returns the status and the JSON body
 /// (`Null` when the body is empty).
 pub async fn send(
