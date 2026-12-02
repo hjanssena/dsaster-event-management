@@ -78,6 +78,7 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Implemented (ADR-006) | Topic for `EventPublished` and `EventUpdated` (C6) |
 | `HTTP_REQUEST_TIMEOUT_MS` | `10000` | Implemented | Total time for one incoming HTTP request |
 | `HTTP_RETRY_AFTER_SECONDS` | `2` | Implemented | `Retry-After` on a `503` when no better value is known |
+| `PUBLIC_BASE_PATH` | not set | Implemented | Path prefix a gateway serves the service under and strips (e.g. `/aura` in Shrine). Swagger UI and the served OpenAPI spec use it for their URLs; routes stay unprefixed. Starts with `/`, no trailing `/` |
 | `VENUE_SERVICE_TIMEOUT_MS` | `2000` | Implemented (ADR-008) | Per-attempt timeout calling Venue Service |
 | `RETRY_MAX_ATTEMPTS` | `3` | Implemented (ADR-008) | Total attempts per outgoing call, including the first |
 | `RETRY_BASE_DELAY_MS` | `100` | Implemented (ADR-008) | Base delay for exponential backoff with full jitter |

@@ -91,6 +91,7 @@ pub fn app_with_venue(conn: &DatabaseConnection, venue_url: &str) -> Router {
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
+            public_base_path: String::new(),
         },
     )
 }
@@ -102,6 +103,7 @@ pub fn app_with(conn: &DatabaseConnection, pagination: PaginationConfig) -> Rout
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
+            public_base_path: String::new(),
         },
     )
 }

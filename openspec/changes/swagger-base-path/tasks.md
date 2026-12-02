@@ -2,7 +2,7 @@
 
 ## 1. Configuration
 
-- [ ] 1.1 Read `PUBLIC_BASE_PATH` into `HttpConfig::public_base_path` in `src/config.rs` (unset → empty; invalid → named startup problem), set it to empty in the `tests/common/mod.rs` router helpers, and document it in `.env.example`, the ADR-006 table and the AGENTS.md variable table. Verify with unit tests in `src/config.rs` for every service-configuration scenario (not set, `/aura`, `/teams/aura`, `aura`, `/aura/`, empty, `/aura?x=1`) and `cargo test --lib config`. Commit: `feat(GH-48): read PUBLIC_BASE_PATH for a gateway path prefix`
+- [x] 1.1 Read `PUBLIC_BASE_PATH` into `HttpConfig::public_base_path` in `src/config.rs` (unset → empty; invalid → named startup problem), set it to empty in the `tests/common/mod.rs` router helpers, and document it in `.env.example`, the ADR-006 table and the AGENTS.md variable table. Verify with unit tests in `src/config.rs` for every service-configuration scenario (not set, `/aura`, `/teams/aura`, `aura`, `/aura/`, empty, `/aura?x=1`) and `cargo test --lib config`. Commit: `feat(GH-48): read PUBLIC_BASE_PATH for a gateway path prefix`
 
 ## 2. Swagger UI behind the base path
 

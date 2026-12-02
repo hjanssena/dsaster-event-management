@@ -258,6 +258,7 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `EVENTS_PAGE_SIZE_MAX` | `100` | Largest `per_page` accepted; larger values are clamped |
 | `KAFKA_BROKERS` | `localhost:9092` | Kafka bootstrap servers |
 | `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Topic for `EventPublished` and `EventUpdated` (C6) |
+| `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
