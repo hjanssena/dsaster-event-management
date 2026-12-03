@@ -237,7 +237,7 @@ Every amount Event Service accepts, stores, returns or publishes is a 64-bit int
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-12-02 | 2026-11-15 | All |
+| Accepted, amended 2026-12-02 and 2026-12-03 | 2026-11-15 | All |
 
 ### Context
 
@@ -261,6 +261,12 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
 | `LOG_FORMAT` | `json` | ADR-012: `json` (one JSON object per line, for Loki) or `text` (readable lines for local runs). Not a number |
 | `LOG_LEVEL` | `info` | ADR-012: a `tracing` filter directive in the syntax `RUST_LOG` uses, such as `info` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read. Not a number |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | ADR-012: OpenTelemetry collector that spans are sent to, at `<endpoint>/v1/traces`. Not set: no export. Not a number: an `http://` URL with a host, without a query |
+| `OTEL_SERVICE_NAME` | `event-management` | ADR-012: the `service.name` of every exported span. Not a number: must not be empty |
+| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | ADR-012: one span export attempt, and the longest wait for the last export at shutdown |
+| `OTEL_TRACES_EXPORT_INTERVAL_MS` | `5000` | ADR-012: longest wait between two span exports |
+| `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` | `2048` | ADR-012: spans waiting for export; new spans are dropped while it is full |
+| `OTEL_TRACES_EXPORT_BATCH_SIZE` | `512` | ADR-012: most spans in one export. Must not be greater than `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
@@ -284,6 +290,10 @@ Adds `EVENT_PUBLISH_JOB_BATCH_SIZE` (ADR-003), and states that field length limi
 ### Amendment - 2026-12-02
 
 Adds `LOG_FORMAT` and `LOG_LEVEL` (ADR-012). They are not numbers, but they follow the same rules: read only in `src/config.rs`, documented defaults, and a refusal to start that names them with every other invalid variable.
+
+### Amendment - 2026-12-03
+
+Adds the six span export variables (ADR-012). `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` keep the names the OpenTelemetry SDK uses, as the platform expects, but only `src/config.rs` reads them; the SDK's own variables have no effect. Export retries are not new variables: they use `RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY_MS` and `RETRY_MAX_DELAY_MS` (ADR-008).
 
 ## ADR-007 - The backend validates every identity, role and session
 
@@ -576,7 +586,7 @@ Today the tests run on `MockEventRepository`, an in-memory `HashMap` that re-imp
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted | 2026-12-02 | All (observability) |
+| Accepted, amended 2026-12-03 | 2026-12-02 | All (observability) |
 
 ### Context
 
@@ -622,3 +632,32 @@ Event Service logged plain text at a fixed `INFO`, with no trace id. It ignored 
 - **`tracing-subscriber`'s JSON formatter.** Rejected: it nests span data under `span`/`spans` and cannot write the OpenTelemetry ids as top-level keys, which the Loki derived field needs.
 - **tower-http's `TraceLayer`.** Replaced by a small Axum middleware: the level depends on both the route and the status, and the parent context must be set when the span is created.
 - **A stricter `LOG_LEVEL` grammar that refuses `verbose`.** Rejected to keep the full `RUST_LOG` syntax, span and field filters included.
+
+### Amendment - 2026-12-03 (span export, #51)
+
+Spans are exported to Tempo, so a trace that Traefik starts continues into Event Service.
+
+- **OTLP/HTTP with protobuf, not gRPC.** When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, ended spans are sent in batches to `<endpoint>/v1/traces`, as Alloy's `:4318` receiver expects. gRPC would add `tonic` for no gain. Without the endpoint nothing is exported, and trace ids still reach the log lines.
+- **`http://` only.** The exporter (`opentelemetry-otlp`) uses its own `reqwest` 0.13, built without TLS: HTTPS would compile a C crypto library or need a hand-installed provider. Shrine's collector is plain HTTP inside the platform network. An `https://` endpoint refuses the start.
+- **A blocking client on the SDK's thread.** The batch processor sends spans from a thread of its own, outside Tokio, so the exporter uses `reqwest`'s blocking client, as the crate's documentation requires for that processor. A slow or missing collector holds up that thread, never a request.
+- **Configuration is explicit.** Only `src/config.rs` reads the variables (ADR-006): the endpoint, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_TIMEOUT_MS`, `OTEL_TRACES_EXPORT_INTERVAL_MS`, `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` and `OTEL_TRACES_EXPORT_BATCH_SIZE`. Everything is passed to the SDK in code, so its own variables have no effect: `OTEL_TRACES_SAMPLER(_ARG)`, `OTEL_SDK_DISABLED`, `OTEL_BSP_*`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SPAN_*_LIMIT`, and the per-signal endpoint, timeout and protocol.
+  - One exception remains, because the exporter reads it whatever the code sets: `OTEL_EXPORTER_OTLP(_TRACES)_HEADERS` adds headers to every export.
+  - `OTEL_EXPORTER_OTLP(_TRACES)_COMPRESSION` is read too, but neither `gzip` nor `zstd` is compiled in, and the exporter ignores a compression it cannot do, so spans are always sent uncompressed.
+  - The resource holds only `service.name`.
+  - Span limits are the SDK's defaults (128 attributes, events and links), pinned in code. They guard the SDK's memory and are not operational settings, so they are not variables.
+- **Retries follow ADR-008.** A failed export (connection error, timeout, `429`, `502`, `503`, `504`) is retried up to `RETRY_MAX_ATTEMPTS` attempts in all, waiting from `RETRY_BASE_DELAY_MS` and doubling up to `RETRY_MAX_DELAY_MS`. The exporter adds jitter of up to `RETRY_BASE_DELAY_MS` instead of drawing the whole wait. Each attempt is limited to `OTEL_EXPORTER_OTLP_TIMEOUT_MS`, and the exporter stops retrying once that much time has passed since the first attempt, so one export lasts at most about twice the timeout. There is no circuit breaker: the bounded queue already limits the cost of a collector that is down.
+- **Export is best effort.** Spans wait in a queue of `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE`; while it is full, new spans are dropped. Losing spans is better than holding requests or memory.
+- **Export failures are logged.** The `internal-logs` feature of the OpenTelemetry crates turns their diagnostics into `tracing` events, written through our subscriber and filtered by `LOG_LEVEL` like any target (`opentelemetry_sdk`, `opentelemetry-otlp`). At the default `info`, a failed export writes a `WARN` from the exporter and an `ERROR` from the batch processor, and the first dropped span writes one `WARN`. These events come from the processor's thread, outside any request, so they carry no trace id.
+- **`http.response.status_code` is recorded as an integer**, as the HTTP semantic conventions and Tempo's span metrics expect.
+
+- **Graceful shutdown.** On SIGTERM (what the platform sends on a deploy) or Ctrl-C, in this order:
+  1. The server stops accepting connections and lets every request in progress finish. Each is still cut at `HTTP_REQUEST_TIMEOUT_MS`, so this step is bounded.
+  2. The spans still queued are sent, waiting at most `OTEL_EXPORTER_OTLP_TIMEOUT_MS`, on a blocking thread so the runtime stays free. A flush that fails or times out is logged at `WARN` and does not delay the exit further: a deploy is never held up by observability.
+  3. The process exits. The publish job and the outbox relay are not stopped first: each of their runs is one transaction, so a run cut short rolls back and runs again on the next start (ADR-003, ADR-009).
+
+Deployment: in Shrine, set `OTEL_EXPORTER_OTLP_ENDPOINT=http://observability.alloy:4318` and `OTEL_SERVICE_NAME=event-management`.
+
+Alternatives considered:
+
+- **The async `reqwest` client** (named in #51). Rejected: the default batch processor runs it without a Tokio reactor. The SDK's Tokio batch processor would allow it, but it is behind an experimental feature.
+- **Leaving queue and batch sizes to the SDK.** Rejected: they are limits, so they are variables (ADR-006), and the SDK would otherwise read `OTEL_BSP_*`.

@@ -25,6 +25,28 @@ pub struct AppConfig {
     pub kafka: KafkaConfig,
     pub idempotency: IdempotencyConfig,
     pub log: LogConfig,
+    pub trace_export: TraceExportConfig,
+}
+
+/// Span export to an OpenTelemetry collector over OTLP/HTTP (ADR-012).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceExportConfig {
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`: an `http://` URL without a trailing `/`,
+    /// such as `http://observability.alloy:4318`. `None` when not set: no
+    /// export. Spans go to `<endpoint>/v1/traces`.
+    pub endpoint: Option<String>,
+    /// `OTEL_SERVICE_NAME`: the `service.name` resource attribute.
+    pub service_name: String,
+    /// `OTEL_EXPORTER_OTLP_TIMEOUT_MS`: one export attempt, and the longest
+    /// wait for the final flush at shutdown.
+    pub timeout: Duration,
+    /// `OTEL_TRACES_EXPORT_INTERVAL_MS`: longest wait between two exports.
+    pub interval: Duration,
+    /// `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE`: spans waiting for export; new
+    /// spans are dropped while it is full.
+    pub max_queue_size: usize,
+    /// `OTEL_TRACES_EXPORT_BATCH_SIZE`: most spans in one export.
+    pub batch_size: usize,
 }
 
 /// What the service writes to stdout (ADR-012).
@@ -296,6 +318,49 @@ impl<F: Fn(&str) -> Option<String>> Reader<F> {
         }
     }
 
+    /// A positive integer that fits in `usize`.
+    fn positive_usize(&mut self, name: &str, default: usize) -> usize {
+        let value = self.positive(name, default as u64);
+        usize::try_from(value).unwrap_or_else(|_| {
+            self.problems.push(format!(
+                "{name} must be at most {}, got {value}",
+                usize::MAX
+            ));
+            default
+        })
+    }
+
+    /// An optional `http://` URL with a host, returned without a trailing `/`
+    /// so a path can be appended. `None` when not set. `https://` is refused:
+    /// the exporter is built without TLS (ADR-012).
+    fn http_endpoint(&mut self, name: &str) -> Option<String> {
+        let raw = (self.lookup)(name)?;
+        let trimmed = raw.trim().trim_end_matches('/');
+        let problem = match reqwest::Url::parse(trimmed) {
+            Ok(url) if url.scheme() == "https" => Some(
+                "must be an http:// URL; https is not supported because the exporter is built without TLS"
+                    .to_string(),
+            ),
+            Ok(url) if url.scheme() != "http" || url.host_str().is_none() => {
+                Some("must be an http:// URL with a host, such as http://observability.alloy:4318".to_string())
+            }
+            Ok(url) if url.query().is_some() || url.fragment().is_some() => {
+                Some("must not have a query or a fragment, since /v1/traces is appended to it".to_string())
+            }
+            Ok(_) => None,
+            Err(err) => Some(format!(
+                "must be an http:// URL with a host, such as http://observability.alloy:4318 ({err})"
+            )),
+        };
+        match problem {
+            None => Some(trimmed.to_string()),
+            Some(problem) => {
+                self.problems.push(format!("{name} {problem}, got {raw:?}"));
+                None
+            }
+        }
+    }
+
     fn millis(&mut self, name: &str, default: u64) -> Duration {
         Duration::from_millis(self.positive(name, default))
     }
@@ -414,6 +479,14 @@ impl AppConfig {
                 format: r.log_format("LOG_FORMAT"),
                 level: r.log_level("LOG_LEVEL", "info"),
             },
+            trace_export: TraceExportConfig {
+                endpoint: r.http_endpoint("OTEL_EXPORTER_OTLP_ENDPOINT"),
+                service_name: r.string("OTEL_SERVICE_NAME", "event-management"),
+                timeout: r.millis("OTEL_EXPORTER_OTLP_TIMEOUT_MS", 10_000),
+                interval: r.millis("OTEL_TRACES_EXPORT_INTERVAL_MS", 5_000),
+                max_queue_size: r.positive_usize("OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE", 2_048),
+                batch_size: r.positive_usize("OTEL_TRACES_EXPORT_BATCH_SIZE", 512),
+            },
         };
 
         let pagination = config.pagination;
@@ -421,6 +494,14 @@ impl AppConfig {
             r.problems.push(format!(
                 "EVENTS_PAGE_SIZE_DEFAULT ({}) must not be greater than EVENTS_PAGE_SIZE_MAX ({})",
                 pagination.default_page_size, pagination.max_page_size
+            ));
+        }
+
+        let export = &config.trace_export;
+        if export.batch_size > export.max_queue_size {
+            r.problems.push(format!(
+                "OTEL_TRACES_EXPORT_BATCH_SIZE ({}) must not be greater than OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE ({})",
+                export.batch_size, export.max_queue_size
             ));
         }
 
@@ -552,6 +633,144 @@ mod tests {
         assert_eq!(config.http.public_base_path, "");
         assert_eq!(config.log.format, LogFormat::Json);
         assert_eq!(config.log.level, "info");
+        assert_eq!(config.trace_export.endpoint, None);
+        assert_eq!(config.trace_export.service_name, "event-management");
+        assert_eq!(config.trace_export.timeout, Duration::from_millis(10_000));
+        assert_eq!(config.trace_export.interval, Duration::from_millis(5_000));
+        assert_eq!(config.trace_export.max_queue_size, 2_048);
+        assert_eq!(config.trace_export.batch_size, 512);
+    }
+
+    // --- Span export (observability-traces) ------------------------------------
+
+    #[test]
+    fn export_variables_are_read() {
+        let config = load(&[
+            DB,
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://observability.alloy:4318",
+            ),
+            ("OTEL_SERVICE_NAME", "events-staging"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT_MS", "500"),
+            ("OTEL_TRACES_EXPORT_INTERVAL_MS", "100"),
+            ("OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE", "10"),
+            ("OTEL_TRACES_EXPORT_BATCH_SIZE", "10"),
+        ])
+        .unwrap();
+        let export = config.trace_export;
+        assert_eq!(
+            export.endpoint.as_deref(),
+            Some("http://observability.alloy:4318")
+        );
+        assert_eq!(export.service_name, "events-staging");
+        assert_eq!(export.timeout, Duration::from_millis(500));
+        assert_eq!(export.interval, Duration::from_millis(100));
+        assert_eq!(export.max_queue_size, 10);
+        assert_eq!(export.batch_size, 10);
+    }
+
+    #[test]
+    fn endpoint_with_a_path_loses_its_trailing_slash() {
+        for (raw, read) in [
+            ("http://collector:4318/", "http://collector:4318"),
+            ("http://collector:4318/otlp/", "http://collector:4318/otlp"),
+            ("http://127.0.0.1:4318", "http://127.0.0.1:4318"),
+        ] {
+            let config = load(&[DB, ("OTEL_EXPORTER_OTLP_ENDPOINT", raw)]).unwrap();
+            assert_eq!(config.trace_export.endpoint.as_deref(), Some(read), "{raw}");
+        }
+    }
+
+    #[test]
+    fn endpoint_that_is_not_an_http_url_is_named() {
+        for raw in [
+            "observability.alloy:4318",
+            "https://collector:4318",
+            "grpc://collector:4317",
+            "http://",
+            "http://collector:4318?x=1",
+            "",
+        ] {
+            let problems = problems(&[DB, ("OTEL_EXPORTER_OTLP_ENDPOINT", raw)]);
+            assert_eq!(problems.len(), 1, "{raw:?}: {problems:?}");
+            assert!(
+                problems[0].contains("OTEL_EXPORTER_OTLP_ENDPOINT"),
+                "{problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn https_endpoint_says_tls_is_not_supported() {
+        let problems = problems(&[
+            DB,
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4318"),
+        ]);
+        assert!(problems[0].contains("TLS"), "{problems:?}");
+    }
+
+    #[test]
+    fn zero_export_interval_is_named() {
+        let problems = problems(&[DB, ("OTEL_TRACES_EXPORT_INTERVAL_MS", "0")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("OTEL_TRACES_EXPORT_INTERVAL_MS"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_export_sizes_and_timeout_are_named() {
+        let problems = problems(&[
+            DB,
+            ("OTEL_EXPORTER_OTLP_TIMEOUT_MS", "10s"),
+            ("OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE", "0"),
+            ("OTEL_TRACES_EXPORT_BATCH_SIZE", "-1"),
+        ]);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        for name in [
+            "OTEL_EXPORTER_OTLP_TIMEOUT_MS",
+            "OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE",
+            "OTEL_TRACES_EXPORT_BATCH_SIZE",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.contains(name)),
+                "{name}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_batch_larger_than_the_queue_is_named() {
+        let problems = problems(&[
+            DB,
+            ("OTEL_TRACES_EXPORT_BATCH_SIZE", "1000"),
+            ("OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE", "100"),
+        ]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("OTEL_TRACES_EXPORT_BATCH_SIZE"));
+        assert!(problems[0].contains("OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE"));
+    }
+
+    #[test]
+    fn empty_service_name_is_named() {
+        let problems = problems(&[DB, ("OTEL_SERVICE_NAME", "")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("OTEL_SERVICE_NAME"), "{problems:?}");
+    }
+
+    #[test]
+    fn sdk_endpoint_variable_is_not_read() {
+        let config = load(&[
+            DB,
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "http://collector:4318/v1/traces",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(config.trace_export.endpoint, None);
     }
 
     // --- LOG_FORMAT and LOG_LEVEL (observability-logs) ---------------------------

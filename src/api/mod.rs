@@ -25,6 +25,22 @@ pub fn build_router(state: AppState, http: &HttpConfig) -> Router {
     layers(routes, http)
 }
 
+/// Serves `router` on `listener` until `shutdown` completes. Then it stops
+/// accepting connections, lets every request in progress finish (each is still
+/// cut at `HTTP_REQUEST_TIMEOUT_MS` by the request guard) and returns.
+pub async fn serve<F>(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
 /// The service's middleware around `router`, innermost first: the request
 /// guard (timeout, `Retry-After`), the server span and request logs, then CORS.
 /// Layers added later wrap earlier ones, so the request logs see the guard's

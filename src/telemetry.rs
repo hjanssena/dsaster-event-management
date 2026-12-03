@@ -1,21 +1,31 @@
-//! Logs and trace context (ADR-012).
+//! Logs, trace context and span export (ADR-012).
 //!
-//! One subscriber, built by [`subscriber`], serves `main.rs` and the tests:
+//! [`build`] makes the one subscriber that serves `main.rs` and the tests:
 //!
 //! - An OpenTelemetry layer turns `tracing` spans at `INFO` and above into
 //!   OpenTelemetry spans, so each has a trace id and a span id. It activates a
-//!   span's context while the span is entered. Spans are not exported yet.
+//!   span's context while the span is entered.
 //! - A fmt layer writes each record that passes `LOG_LEVEL` as one JSON object
 //!   per line (`LOG_FORMAT=json`) or as a readable line (`LOG_FORMAT=text`).
 //!
 //! The two layers have their own filters: `LOG_LEVEL` decides which lines are
 //! written, never which spans exist, so a quiet level keeps every trace.
+//!
+//! When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, ended spans are queued and sent in
+//! batches over OTLP/HTTP protobuf by a batch processor on its own thread, so a
+//! slow or missing collector never holds up a request. Every setting is passed
+//! in code from `AppConfig`: the SDK's own `OTEL_*` variables have no effect.
 
 use std::fmt;
+use std::time::Duration;
 
 use opentelemetry::trace::{TraceContextExt, TracerProvider};
+use opentelemetry_otlp::{Protocol, RetryPolicy, WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
+use opentelemetry_sdk::trace::{
+    BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracer, SdkTracerProvider, SpanLimits,
+};
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
@@ -26,10 +36,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Layer, Registry};
 
-use crate::config::{LogConfig, LogFormat};
+use crate::config::{LogConfig, LogFormat, RetryConfig, TraceExportConfig};
 
 /// Name of the tracer that creates Event Service's spans.
 const TRACER_NAME: &str = "event-management";
+
+/// Path of the OTLP/HTTP traces receiver, appended to the endpoint.
+const TRACES_PATH: &str = "/v1/traces";
 
 /// Keys every JSON line owns. An event field with one of these names is written
 /// as `field.<name>` instead, so it can never replace them.
@@ -42,34 +55,150 @@ const RESERVED_KEYS: [&str; 6] = [
     "span_id",
 ];
 
-/// What `main.rs` keeps for the life of the process: the tracer provider that
-/// makes the span ids. #51 adds the exporter and its shutdown here.
+/// What `main.rs` keeps for the life of the process: the tracer provider, which
+/// holds the span export queue.
+///
+/// Call [`Telemetry::shutdown`] before exit to send the queued spans. Dropping
+/// it shuts down the same way, so the SDK's own fixed wait is never used.
 pub struct Telemetry {
-    _provider: SdkTracerProvider,
+    provider: SdkTracerProvider,
+    flush_timeout: Duration,
+    export_error: Option<String>,
 }
 
-/// Installs the subscriber for the process, writing to stdout.
-pub fn init(log: &LogConfig) -> Telemetry {
-    let provider = tracer_provider();
-    let subscriber = subscriber(log, tracer(&provider), std::io::stdout);
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("a global tracing subscriber was already set");
-    Telemetry {
-        _provider: provider,
+impl Telemetry {
+    /// Sends the spans still queued and stops the export thread, waiting at most
+    /// `OTEL_EXPORTER_OTLP_TIMEOUT_MS`. Blocks the calling thread: call it from
+    /// `spawn_blocking` inside Tokio.
+    pub fn shutdown(self) -> Result<(), String> {
+        self.provider
+            .shutdown_with_timeout(self.flush_timeout)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Why span export is off although an endpoint is set, if it is.
+    pub fn export_error(&self) -> Option<&str> {
+        self.export_error.as_deref()
     }
 }
 
-/// The tracer provider: it continues a caller's sampling decision and samples
-/// every new trace, as Traefik does (`ParentBased(AlwaysOn)`). It has no span
-/// processor, so ended spans are dropped.
-pub fn tracer_provider() -> SdkTracerProvider {
-    SdkTracerProvider::builder()
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        // Already shut down returns an error that means nothing here.
+        let _ = self.provider.shutdown_with_timeout(self.flush_timeout);
+    }
+}
+
+/// Installs the subscriber for the process, writing to stdout.
+pub fn init(log: &LogConfig, export: &TraceExportConfig, retry: &RetryConfig) -> Telemetry {
+    let (subscriber, telemetry) = build(log, export, retry, std::io::stdout);
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("a global tracing subscriber was already set");
+    if let Some(err) = telemetry.export_error() {
+        tracing::error!(error = %err, "span export is off: the OTLP exporter could not be built");
+    }
+    telemetry
+}
+
+/// The service's subscriber, writing lines to `make_writer`, and the
+/// [`Telemetry`] that owns its tracer provider. `main.rs` passes stdout; tests
+/// pass a buffer and a stub collector, so they run the production code.
+pub fn build<W>(
+    log: &LogConfig,
+    export: &TraceExportConfig,
+    retry: &RetryConfig,
+    make_writer: W,
+) -> (
+    impl Subscriber + Send + Sync + for<'a> LookupSpan<'a>,
+    Telemetry,
+)
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    let (provider, export_error) = tracer_provider(export, retry);
+    let subscriber = subscriber(log, tracer(&provider), make_writer);
+    let telemetry = Telemetry {
+        provider,
+        flush_timeout: export.timeout,
+        export_error,
+    };
+    (subscriber, telemetry)
+}
+
+/// The tracer provider, configured only from `export` and `retry`:
+///
+/// - It continues a caller's sampling decision and samples every new trace, as
+///   Traefik does (`ParentBased(AlwaysOn)`).
+/// - Span limits are the SDK's defaults, pinned; the resource holds only
+///   `service.name`.
+/// - With an endpoint, ended spans go to a batch processor that sends them to
+///   `<endpoint>/v1/traces`. Without one, they are dropped.
+///
+/// Returns the reason export is off when the exporter could not be built.
+fn tracer_provider(
+    export: &TraceExportConfig,
+    retry: &RetryConfig,
+) -> (SdkTracerProvider, Option<String>) {
+    let builder = SdkTracerProvider::builder()
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
+        .with_span_limits(SpanLimits::default())
+        .with_resource(
+            Resource::builder_empty()
+                .with_service_name(export.service_name.clone())
+                .build(),
+        );
+
+    let Some(endpoint) = &export.endpoint else {
+        return (builder.build(), None);
+    };
+    match span_processor(endpoint, export, retry) {
+        Ok(processor) => (builder.with_span_processor(processor).build(), None),
+        Err(err) => (builder.build(), Some(err)),
+    }
+}
+
+/// The OTLP/HTTP exporter in a batch processor, with every setting explicit so
+/// `OTEL_BSP_*` and `OTEL_EXPORTER_OTLP_TRACES_*` change nothing.
+fn span_processor(
+    endpoint: &str,
+    export: &TraceExportConfig,
+    retry: &RetryConfig,
+) -> Result<BatchSpanProcessor, String> {
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(format!("{endpoint}{TRACES_PATH}"))
+        .with_protocol(Protocol::HttpBinary)
+        .with_timeout(export.timeout)
+        .with_retry_policy(retry_policy(retry))
         .build()
+        .map_err(|err| err.to_string())?;
+
+    let batch = BatchConfigBuilder::default()
+        .with_scheduled_delay(export.interval)
+        .with_max_queue_size(export.max_queue_size)
+        .with_max_export_batch_size(export.batch_size)
+        .build();
+
+    Ok(BatchSpanProcessor::builder(exporter)
+        .with_batch_config(batch)
+        .build())
+}
+
+/// Export retries follow ADR-008: `RETRY_MAX_ATTEMPTS` attempts in all, waits
+/// from `RETRY_BASE_DELAY_MS` doubling up to `RETRY_MAX_DELAY_MS`. The exporter
+/// adds jitter instead of drawing the whole wait, so it is capped at the base
+/// delay. The exporter also stops retrying once `OTEL_EXPORTER_OTLP_TIMEOUT_MS`
+/// has passed since the first attempt.
+fn retry_policy(retry: &RetryConfig) -> RetryPolicy {
+    RetryPolicy::default()
+        .with_max_retries(retry.max_attempts.saturating_sub(1) as usize)
+        .with_initial_delay(retry.base_delay)
+        .with_max_delay(retry.max_delay)
+        .with_max_jitter(retry.base_delay)
 }
 
 /// A tracer from `provider` with Event Service's tracer name.
-pub fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
+fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
     provider.tracer(TRACER_NAME)
 }
 
@@ -79,14 +208,14 @@ pub fn propagator() -> TraceContextPropagator {
     TraceContextPropagator::new()
 }
 
-/// The service's subscriber, writing lines to `make_writer`. `main.rs` passes
-/// stdout; tests pass a buffer, so they check the production format and filters.
+/// The subscriber: lines to `make_writer` filtered by `LOG_LEVEL`, and spans
+/// from `INFO` up to `tracer`.
 ///
 /// # Panics
 ///
 /// If `log.level` is not a valid filter directive. `AppConfig` has already
 /// checked it, so this only happens with a hand-built `LogConfig`.
-pub fn subscriber<W>(
+fn subscriber<W>(
     log: &LogConfig,
     tracer: SdkTracer,
     make_writer: W,
@@ -271,12 +400,24 @@ mod tests {
     /// Runs `body` under the service's subscriber and returns what it wrote.
     fn written(format: LogFormat, level: &str, body: impl FnOnce()) -> String {
         let buffer = Buffer::default();
-        let provider = tracer_provider();
         let log = LogConfig {
             format,
             level: level.to_string(),
         };
-        let subscriber = subscriber(&log, tracer(&provider), buffer.clone());
+        let export = TraceExportConfig {
+            endpoint: None,
+            service_name: "event-management".to_string(),
+            timeout: Duration::from_millis(100),
+            interval: Duration::from_millis(100),
+            max_queue_size: 16,
+            batch_size: 16,
+        };
+        let retry = RetryConfig {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+        };
+        let (subscriber, _telemetry) = build(&log, &export, &retry, buffer.clone());
         tracing::subscriber::with_default(subscriber, body);
         buffer.text()
     }

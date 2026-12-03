@@ -1,5 +1,5 @@
 //! Captures what the service logs (ADR-012). Each test installs the production
-//! subscriber (`telemetry::subscriber`) as its thread's default, writing into a
+//! subscriber (`telemetry::build`, without span export) as its thread's default, writing into a
 //! buffer of its own, so parallel tests never see each other's lines.
 //!
 //! `#[tokio::test]` runs on the current thread, so everything a test drives
@@ -7,13 +7,14 @@
 
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
 
-use eventManagement_api::config::{LogConfig, LogFormat};
-use eventManagement_api::telemetry;
+use eventManagement_api::config::{LogConfig, LogFormat, RetryConfig, TraceExportConfig};
+use eventManagement_api::telemetry::{self, Telemetry};
 
 /// The lines written while the capture is installed.
 #[derive(Clone, Default)]
@@ -25,19 +26,39 @@ pub struct LogCapture {
 pub struct Capture {
     pub logs: LogCapture,
     _guard: DefaultGuard,
-    _provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    _telemetry: Telemetry,
 }
 
 /// Installs the service's subscriber with this configuration for the current
 /// thread, writing into a buffer.
 pub fn capture(log: &LogConfig) -> Capture {
     let logs = LogCapture::default();
-    let provider = telemetry::tracer_provider();
-    let subscriber = telemetry::subscriber(log, telemetry::tracer(&provider), logs.clone());
+    let (subscriber, telemetry) = telemetry::build(log, &no_export(), &one_attempt(), logs.clone());
     Capture {
         logs,
         _guard: tracing::subscriber::set_default(subscriber),
-        _provider: provider,
+        _telemetry: telemetry,
+    }
+}
+
+/// Span export off: spans get ids but are dropped when they end.
+pub fn no_export() -> TraceExportConfig {
+    TraceExportConfig {
+        endpoint: None,
+        service_name: "event-management".to_string(),
+        timeout: Duration::from_millis(500),
+        interval: Duration::from_millis(100),
+        max_queue_size: 2048,
+        batch_size: 512,
+    }
+}
+
+/// Outgoing calls get one attempt.
+pub fn one_attempt() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 1,
+        base_delay: Duration::from_millis(10),
+        max_delay: Duration::from_millis(10),
     }
 }
 
