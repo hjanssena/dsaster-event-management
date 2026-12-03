@@ -688,4 +688,14 @@ An organizer's change reaches Kafka later than the request that made it: after `
   - It is `NULL` when the row was written outside a trace, and for rows written before the migration.
   - One `text` column, as the propagator's carrier, rather than a column per header: it is only ever read back whole, and it holds whatever the propagator writes.
 - **Each publish job run is the root span of a new trace,** `publish job`, with `purged` and `published`. Every run exports one span, idle or not (one per `EVENT_PUBLISH_JOB_INTERVAL_SECONDS`), because the context must exist before the run knows whether it will publish anything.
+- **A relay run that reads rows is the root span of a new trace,** `outbox relay`, with `read` and `sent`, and an error status when its batch stopped at a failed row. A run that reads nothing, or does not get the relay lock, creates no span, so the relay exports nothing while idle.
+- **Each row is sent in a producer span,** `send <topic>`.
+  - Attributes: `messaging.system=kafka`, `messaging.operation.type=send`, `messaging.destination.name`, `messaging.kafka.message.key` (the event id) and `outbox.id`. After Kafka acknowledges the row, also `messaging.destination.partition.id` and `messaging.kafka.offset`. When the send fails, `error.type` (the Kafka error code, `MessageTimedOut` for an unreachable broker) and an error status.
+  - Its parent is the row's stored context, so the message continues the request's trace, however late it is sent. It links to the relay run's span, so Tempo can go from the message to the run that sent it.
+  - A row without a stored context is a child of the relay run's span.
+  - Sampling follows the parent: an unsampled request's producer span is not exported, but its trace id and flag still reach the headers.
+- **The message carries the producer span's context as Kafka headers:** `traceparent`, and `tracestate` when the trace has one. A consumer span then becomes a child of the producer span.
+  - A row without a stored context is sent without headers. Otherwise every such row of a batch would share the relay run's trace, and unrelated consumers would join one trace.
+  - The key and value do not change, and the envelope gets no trace field: tracing never changes what a consumer stores.
+- **Consumers** (contract, consumer rule 6) extract the headers with a W3C propagator, process each message in a span of kind consumer whose parent is that context, and log `kafka message received` and `kafka message processed` (`outcome`, `duration_ms`) inside it.
 

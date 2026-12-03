@@ -16,18 +16,22 @@ use uuid::Uuid;
 use eventManagement_api::config::OutboxConfig;
 use eventManagement_api::model::{event, outbox};
 use eventManagement_api::repository::{PropagationRepository, RELAY_LOCK_ID};
-use eventManagement_api::service::event_publisher::{EventPublisher, KafkaPublisher};
+use eventManagement_api::service::event_publisher::{
+    Delivery, EventPublisher, KafkaPublisher, OutgoingMessage, PublishError,
+};
 use eventManagement_api::service::{outbox_relay, publish_job};
 
 use common::auth::{ORGANIZER_ID, organizer_bearer};
 use common::db::TestDb;
 use common::fixtures::{days, insert, now, scheduled};
 use common::kafka::{
-    TEST_KAFKA_BROKERS, publisher, read, read_extra, test_brokers_from, topic,
+    TEST_KAFKA_BROKERS, publisher, read, read_extra, read_messages, test_brokers_from, topic,
     unreachable_publisher,
 };
 use common::logs::capture_json;
-use common::trace::{TRACE_ID, TRACEPARENT, stored, stored_parent, with_trace};
+use common::trace::{
+    PARENT_SPAN_ID, TRACE_ID, TRACEPARENT, TraceParent, stored, stored_parent, with_trace,
+};
 use common::{json_request, send};
 
 const LEAD_DAYS: u32 = 10;
@@ -87,6 +91,15 @@ async fn all_rows(conn: &DatabaseConnection) -> Vec<outbox::Model> {
         .unwrap()
 }
 
+/// A message without headers.
+fn message<'a>(key: &'a str, payload: &'a [u8]) -> OutgoingMessage<'a> {
+    OutgoingMessage {
+        key,
+        payload,
+        headers: Vec::new(),
+    }
+}
+
 fn versions(messages: &[(String, Value)]) -> Vec<i64> {
     messages
         .iter()
@@ -106,10 +119,14 @@ fn missing_kafka_variable_explains_how_to_start_kafka() {
 #[tokio::test]
 async fn publisher_delivers_a_keyed_message() {
     let topic = topic();
-    publisher(&topic)
-        .publish("event-1", br#"{"type":"EventPublished","version":1}"#)
+    let delivery = publisher(&topic)
+        .publish(message(
+            "event-1",
+            br#"{"type":"EventPublished","version":1}"#,
+        ))
         .await
         .unwrap();
+    assert!(delivery.offset >= 0, "{delivery:?}");
     let messages = read(&topic, 1).await;
     assert_eq!(messages[0].0, "event-1");
     assert_eq!(messages[0].1["version"], 1);
@@ -120,8 +137,8 @@ async fn each_test_reads_only_its_own_topic() {
     let (first, second) = (topic(), topic());
     let (pa, pb) = (publisher(&first), publisher(&second));
     let (a, b) = tokio::join!(
-        pa.publish("a", br#"{"version":1}"#),
-        pb.publish("b", br#"{"version":2}"#)
+        pa.publish(message("a", br#"{"version":1}"#)),
+        pb.publish(message("b", br#"{"version":2}"#))
     );
     a.unwrap();
     b.unwrap();
@@ -294,12 +311,19 @@ struct FailOn {
 
 #[async_trait]
 impl EventPublisher for FailOn {
-    async fn publish(&self, key: &str, payload: &[u8]) -> Result<(), String> {
+    fn topic(&self) -> &str {
+        self.inner.topic()
+    }
+
+    async fn publish(&self, message: OutgoingMessage<'_>) -> Result<Delivery, PublishError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call == self.fail_on {
-            return Err("injected failure".to_string());
+            return Err(PublishError {
+                code: "Injected".to_string(),
+                message: "injected failure".to_string(),
+            });
         }
-        self.inner.publish(key, payload).await
+        self.inner.publish(message).await
     }
 }
 
@@ -416,4 +440,115 @@ async fn row_written_outside_a_trace_has_no_trace_context() {
     let rows = all_rows(&db.conn).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(stored(&rows[0]), None);
+}
+
+// --- Kafka messages carry the row's trace context (observability-traces) -----------
+
+/// A published event edited once with these trace headers, its edit row, and the
+/// relay run that sends both rows. Returns the edit row and the edit's message.
+async fn traced_edit_sent(
+    db: &TestDb,
+    traceparent: &str,
+    tracestate: Option<&str>,
+) -> (outbox::Model, common::kafka::ReadMessage) {
+    let id = published_rows(&db.conn, 1).await[0];
+    assert_eq!(
+        traced_edit(&db.conn, id, traceparent, tracestate).await,
+        StatusCode::OK
+    );
+    let topic = topic();
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic))
+        .await
+        .unwrap();
+    assert_eq!(run.sent, 2);
+    let edit = all_rows(&db.conn).await.pop().unwrap();
+    let message = read_messages(&topic, 2).await.pop().unwrap();
+    (edit, message)
+}
+
+#[tokio::test]
+async fn message_carries_the_edits_trace_and_the_same_key_and_value() {
+    let db = TestDb::new().await;
+    let _capture = capture_json("info");
+
+    let (edit, message) = traced_edit_sent(&db, TRACEPARENT, None).await;
+
+    let header = TraceParent::parse(&message.headers["traceparent"]);
+    assert_eq!(header.trace_id, TRACE_ID);
+    assert_eq!(header.flags, "01");
+    assert_ne!(header.span_id, PARENT_SPAN_ID);
+    assert_ne!(header.span_id, stored_parent(&edit).span_id);
+    assert!(!message.headers.contains_key("tracestate"), "{message:?}");
+    assert_eq!(message.key, edit.event_id.to_string());
+    assert_eq!(message.value, edit.payload);
+    assert!(message.value.get("traceparent").is_none());
+}
+
+#[tokio::test]
+async fn message_keeps_an_unsampled_callers_decision() {
+    let db = TestDb::new().await;
+    let _capture = capture_json("info");
+    let unsampled = format!("00-{TRACE_ID}-{PARENT_SPAN_ID}-00");
+
+    let (_, message) = traced_edit_sent(&db, &unsampled, None).await;
+
+    let header = TraceParent::parse(&message.headers["traceparent"]);
+    assert_eq!(header.trace_id, TRACE_ID);
+    assert_eq!(header.flags, "00");
+}
+
+#[tokio::test]
+async fn message_carries_the_trace_state() {
+    let db = TestDb::new().await;
+    let _capture = capture_json("info");
+
+    let (_, message) = traced_edit_sent(&db, TRACEPARENT, Some("vendor=value")).await;
+
+    assert_eq!(message.headers["tracestate"], "vendor=value");
+}
+
+#[tokio::test]
+async fn row_without_trace_context_is_sent_without_headers() {
+    let db = TestDb::new().await;
+    let id = published_rows(&db.conn, 1).await[0];
+    let topic = topic();
+
+    // Tracing is on while the relay sends, but the row has no stored context.
+    let _capture = capture_json("info");
+    PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic))
+        .await
+        .unwrap();
+
+    let message = read_messages(&topic, 1).await.pop().unwrap();
+    assert_eq!(message.key, id.to_string());
+    assert!(message.headers.is_empty(), "{:?}", message.headers);
+}
+
+#[tokio::test]
+async fn edit_during_an_outage_is_sent_later_with_the_requests_trace() {
+    let db = TestDb::new().await;
+    let _capture = capture_json("info");
+    let id = published_rows(&db.conn, 1).await[0];
+    assert_eq!(
+        traced_edit(&db.conn, id, TRACEPARENT, None).await,
+        StatusCode::OK
+    );
+    let topic = topic();
+    let repo = PropagationRepository::new(db.conn.clone());
+
+    let down = repo
+        .relay_batch(100, &unreachable_publisher(&topic))
+        .await
+        .unwrap();
+    assert!(down.failed);
+    let back = repo.relay_batch(100, &publisher(&topic)).await.unwrap();
+    assert_eq!(back.sent, 2);
+
+    let message = read_messages(&topic, 2).await.pop().unwrap();
+    assert_eq!(
+        TraceParent::parse(&message.headers["traceparent"]).trace_id,
+        TRACE_ID
+    );
 }

@@ -32,6 +32,8 @@ pub const STATUS_CODE_ERROR: i32 = 2;
 pub const SPAN_KIND_SERVER: i32 = 2;
 /// The OTLP kind of a client span.
 pub const SPAN_KIND_CLIENT: i32 = 3;
+/// The OTLP kind of a producer span.
+pub const SPAN_KIND_PRODUCER: i32 = 4;
 
 /// A request the stub received, on any path.
 #[derive(Debug, Clone)]
@@ -99,6 +101,15 @@ impl ReceivedSpan {
 
     pub fn span_id(&self) -> String {
         hex(&self.span.span_id)
+    }
+
+    /// The span ids this span links to.
+    pub fn linked_span_ids(&self) -> Vec<String> {
+        self.span
+            .links
+            .iter()
+            .map(|link| hex(&link.span_id))
+            .collect()
     }
 
     /// The span's status code: `0` unset, `1` ok, `2` error.

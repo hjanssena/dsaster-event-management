@@ -48,7 +48,7 @@ pub fn capture(log: &LogConfig) -> Capture {
 /// the subscriber of whichever thread reaches it first, so a parallel test without
 /// a capture could disable a callsite for every capture. With two, the interest
 /// combines every registered dispatcher, and a capture keeps its callsites enabled.
-fn keep_interest_shared() {
+pub fn keep_interest_shared() {
     static ANCHOR: OnceLock<Dispatch> = OnceLock::new();
     ANCHOR.get_or_init(|| Dispatch::new(NoSubscriber::default()));
 }

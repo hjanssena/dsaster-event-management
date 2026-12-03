@@ -6,13 +6,13 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
     QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait, sea_query::Expr,
 };
-use tracing::warn;
 use uuid::Uuid;
 
 use crate::core::error::AppError;
 use crate::model::{event, outbox};
 use crate::repository::event_repo::{active_zones, write_outbox};
 use crate::service::event_publisher::EventPublisher;
+use crate::service::outbox_relay::{Sent, send_rows};
 
 /// The advisory lock id the outbox relay holds for one run (ADR-009). An
 /// identifier, not a limit: "OUTBOX" in ASCII.
@@ -136,22 +136,16 @@ impl PropagationRepository {
             read: rows.len(),
             ..RelayRun::default()
         };
-        let mut acknowledged = Vec::with_capacity(rows.len());
-        for row in rows {
-            let payload = serde_json::to_vec(&row.payload)
-                .map_err(|err| AppError::InternalServerError(err.to_string()))?;
-            match publisher.publish(&row.event_id.to_string(), &payload).await {
-                Ok(()) => acknowledged.push(row.id),
-                Err(err) => {
-                    warn!(
-                        "Outbox row {} (event {}) not sent: {err}",
-                        row.id, row.event_id
-                    );
-                    run.failed = true;
-                    break;
-                }
-            }
+        if rows.is_empty() {
+            // An idle run: no span (ADR-012).
+            txn.commit().await?;
+            return Ok(run);
         }
+        let Sent {
+            acknowledged,
+            failed,
+        } = send_rows(publisher, &rows).await?;
+        run.failed = failed;
 
         run.sent = acknowledged.len();
         if !acknowledged.is_empty() {

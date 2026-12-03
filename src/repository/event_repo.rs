@@ -11,7 +11,6 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use opentelemetry::propagation::TextMapPropagator;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -257,12 +256,11 @@ pub(crate) async fn write_outbox<C: ConnectionTrait>(
 /// can continue this trace when it sends the row (ADR-012). `None` outside a
 /// traced span.
 fn current_trace_context() -> Option<String> {
-    let mut carrier: HashMap<String, String> = HashMap::new();
-    telemetry::propagator().inject_context(&Span::current().context(), &mut carrier);
-    if carrier.is_empty() {
+    let headers = telemetry::trace_headers(&Span::current().context());
+    if headers.is_empty() {
         return None;
     }
-    serde_json::to_string(&carrier).ok()
+    serde_json::to_string(&headers).ok()
 }
 
 /// The active zones of an event, in the order reads use.

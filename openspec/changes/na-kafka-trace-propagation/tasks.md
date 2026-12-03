@@ -19,7 +19,7 @@ Each task is one commit, with the message given, and its tests must pass before 
 
 ## 2. Producer spans and headers
 
-- [ ] 2.1 Send each row in a producer span with its trace headers (design §3–§6).
+- [x] 2.1 Send each row in a producer span with its trace headers (design §3–§6).
   - **`src/service/event_publisher.rs`:** `OutgoingMessage`, `Delivery`, `PublishError` and `topic()`. `KafkaPublisher` sends `OwnedHeaders` and maps the partition, offset and error code.
   - **`src/service/outbox_relay.rs`:** `send_rows` creates the `outbox relay` run span, a producer span per row with the stored parent and a link to the run, and the headers from the producer span (none for a `NULL` context). It records the delivery or the error.
   - **`src/repository/propagation_repo.rs`:** `relay_batch` calls `send_rows` only when it read rows, and marks the acknowledged ids.

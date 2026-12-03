@@ -13,17 +13,23 @@ use tracing::subscriber::DefaultGuard;
 
 use eventManagement_api::api;
 use eventManagement_api::config::{AppConfig, HttpConfig, RetryConfig, TraceExportConfig};
+use eventManagement_api::config::{IdempotencyConfig, PublishJobConfig};
+use eventManagement_api::model::{event, outbox};
+use eventManagement_api::repository::PropagationRepository;
+use eventManagement_api::service::publish_job;
 use eventManagement_api::telemetry::{self, Telemetry};
 
 use common::auth::{ORGANIZER_ID, organizer_bearer};
 use common::db::TestDb;
 use common::fixtures::draft;
-use common::fixtures::{insert, published};
-use common::logs::LogCapture;
+use common::fixtures::{days, insert, now, published, scheduled};
+use common::kafka::{publisher, topic, unreachable_publisher};
+use common::logs::{LogCapture, keep_interest_shared};
 use common::otlp_stub::{
-    OtlpStub, ReceivedSpan, SPAN_KIND_CLIENT, SPAN_KIND_SERVER, STATUS_CODE_ERROR, Scripted,
-    export_to, fast_retry,
+    OtlpStub, ReceivedSpan, SPAN_KIND_CLIENT, SPAN_KIND_PRODUCER, SPAN_KIND_SERVER,
+    STATUS_CODE_ERROR, Scripted, export_to, fast_retry,
 };
+use common::trace::stored_parent;
 use common::venue_stub::VenueStub;
 use common::{create_request, json_request, send};
 use uuid::Uuid;
@@ -59,6 +65,7 @@ fn exporting(export: &TraceExportConfig, retry: &RetryConfig) -> Exporting {
         format: eventManagement_api::config::LogFormat::Json,
         level: "info".to_string(),
     };
+    keep_interest_shared();
     let (subscriber, telemetry) = telemetry::build(&log, export, retry, logs.clone());
     Exporting {
         logs,
@@ -601,4 +608,234 @@ async fn final_answer_from_venue_service_is_not_an_error() {
     assert_client_span(&clients[0], &server, "/venues/{id}", &token);
     assert_eq!(clients[0].int("http.response.status_code"), Some(404));
     assert_ne!(clients[0].status_code(), STATUS_CODE_ERROR);
+}
+
+// --- Background runs and the Kafka producer span -------------------------------------------
+
+const LEAD_DAYS: u32 = 10;
+
+/// A `Scheduled` event whose visibility moment has passed, not yet published.
+async fn due_event(db: &TestDb) -> Uuid {
+    let now = now();
+    insert(
+        &db.conn,
+        event::Model {
+            event_starts_at: Some(now + days(29)),
+            sale_starts_at: Some(now + days(9)),
+            sale_ends_at: Some(now + days(28)),
+            ..scheduled(ORGANIZER_ID)
+        },
+    )
+    .await
+    .id
+}
+
+/// `n` due events published by `drain`, outside any span: rows without context.
+async fn untraced_rows(db: &TestDb, n: usize) {
+    for _ in 0..n {
+        due_event(db).await;
+    }
+    let repo = PropagationRepository::new(db.conn.clone());
+    assert_eq!(
+        publish_job::drain(&repo, LEAD_DAYS, 100).await.unwrap() as usize,
+        n
+    );
+}
+
+async fn outbox_rows(db: &TestDb) -> Vec<outbox::Model> {
+    use sea_orm::{EntityTrait, QueryOrder};
+    outbox::Entity::find()
+        .order_by_asc(outbox::Column::Id)
+        .all(&db.conn)
+        .await
+        .unwrap()
+}
+
+fn named<'a>(spans: &'a [ReceivedSpan], name: &str) -> Vec<&'a ReceivedSpan> {
+    spans.iter().filter(|span| span.name() == name).collect()
+}
+
+fn producers(spans: &[ReceivedSpan]) -> Vec<&ReceivedSpan> {
+    spans
+        .iter()
+        .filter(|span| span.span.kind == SPAN_KIND_PRODUCER)
+        .collect()
+}
+
+#[tokio::test]
+async fn publish_job_run_is_a_root_span_whose_trace_its_rows_carry() {
+    let db = TestDb::new().await;
+    let id = due_event(&db).await;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let job = PublishJobConfig {
+        visibility_lead_days: LEAD_DAYS,
+        interval: Duration::from_secs(60),
+        batch_size: 100,
+    };
+    let idempotency = IdempotencyConfig {
+        key_ttl: Duration::from_secs(24 * 3600),
+    };
+    let repo = PropagationRepository::new(db.conn.clone());
+    assert_eq!(
+        publish_job::run_once(&repo, &job, &idempotency)
+            .await
+            .unwrap(),
+        1
+    );
+    exporting.shutdown().await.unwrap();
+
+    let spans = collector.spans();
+    let runs = named(&spans, "publish job");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].parent_span_id(), "");
+    assert_eq!(runs[0].int("published"), Some(1));
+    let row = outbox_rows(&db).await.pop().unwrap();
+    assert_eq!(row.event_id, id);
+    let stored = stored_parent(&row);
+    assert_eq!(runs[0].trace_id(), stored.trace_id);
+    assert_eq!(runs[0].span_id(), stored.span_id);
+}
+
+#[tokio::test]
+async fn idle_relay_run_exports_no_span() {
+    let db = TestDb::new().await;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic()))
+        .await
+        .unwrap();
+    assert_eq!(run.read, 0);
+    exporting.shutdown().await.unwrap();
+
+    assert!(collector.spans().is_empty(), "{:?}", collector.spans());
+}
+
+#[tokio::test]
+async fn relay_run_with_rows_exports_one_run_span() {
+    let db = TestDb::new().await;
+    untraced_rows(&db, 2).await;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic()))
+        .await
+        .unwrap();
+    assert_eq!(run.sent, 2);
+    exporting.shutdown().await.unwrap();
+
+    let spans = collector.spans();
+    let runs = named(&spans, "outbox relay");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].parent_span_id(), "");
+    assert_eq!(runs[0].int("read"), Some(2));
+    assert_eq!(runs[0].int("sent"), Some(2));
+    assert_ne!(runs[0].status_code(), STATUS_CODE_ERROR);
+}
+
+#[tokio::test]
+async fn producer_span_continues_the_edits_trace_and_links_the_run() {
+    let db = TestDb::new().await;
+    untraced_rows(&db, 1).await;
+    let id = outbox_rows(&db).await[0].event_id;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let mut edit = json_request(
+        "PATCH",
+        &format!("/api/v1/events/{id}"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        &json!({"description": "Traced edit"}),
+    );
+    edit.headers_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    assert_eq!(send(&common::app(&db.conn), edit).await.0, StatusCode::OK);
+    let topic = topic();
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic))
+        .await
+        .unwrap();
+    assert_eq!(run.sent, 2);
+    exporting.shutdown().await.unwrap();
+
+    let spans = collector.spans();
+    let server = named(&spans, "PATCH /api/v1/events/:id")[0];
+    let relay = named(&spans, "outbox relay")[0];
+    let producer = *producers(&spans)
+        .iter()
+        .find(|span| span.trace_id() == TRACE_ID)
+        .expect("a producer span in the edit's trace");
+    let edit_row = outbox_rows(&db).await.pop().unwrap();
+    assert_eq!(producer.name(), format!("send {topic}"));
+    assert_eq!(producer.parent_span_id(), server.span_id());
+    assert_eq!(producer.linked_span_ids(), vec![relay.span_id()]);
+    assert_eq!(producer.string("messaging.system"), Some("kafka"));
+    assert_eq!(producer.string("messaging.operation.type"), Some("send"));
+    assert_eq!(
+        producer.string("messaging.destination.name"),
+        Some(topic.as_str())
+    );
+    assert_eq!(
+        producer.string("messaging.kafka.message.key"),
+        Some(id.to_string().as_str())
+    );
+    assert_eq!(producer.int("outbox.id"), Some(edit_row.id));
+    assert!(
+        producer
+            .string("messaging.destination.partition.id")
+            .is_some()
+    );
+    assert!(producer.int("messaging.kafka.offset").is_some());
+    assert_ne!(producer.status_code(), STATUS_CODE_ERROR);
+}
+
+#[tokio::test]
+async fn producer_span_records_an_unreachable_broker() {
+    let db = TestDb::new().await;
+    untraced_rows(&db, 1).await;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &unreachable_publisher(&topic()))
+        .await
+        .unwrap();
+    assert!(run.failed);
+    exporting.shutdown().await.unwrap();
+
+    let spans = collector.spans();
+    let producer = producers(&spans)[0];
+    assert_eq!(producer.string("error.type"), Some("MessageTimedOut"));
+    assert_eq!(producer.status_code(), STATUS_CODE_ERROR);
+    assert_eq!(producer.int("messaging.kafka.offset"), None);
+    assert_eq!(
+        named(&spans, "outbox relay")[0].status_code(),
+        STATUS_CODE_ERROR
+    );
+}
+
+#[tokio::test]
+async fn row_without_context_is_sent_in_a_child_of_the_run() {
+    let db = TestDb::new().await;
+    untraced_rows(&db, 1).await;
+    let collector = OtlpStub::start();
+    let mut exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic()))
+        .await
+        .unwrap();
+    exporting.shutdown().await.unwrap();
+
+    let spans = collector.spans();
+    let relay = named(&spans, "outbox relay")[0];
+    let producer = producers(&spans)[0];
+    assert_eq!(producer.parent_span_id(), relay.span_id());
+    assert_eq!(producer.trace_id(), relay.trace_id());
+    assert!(producer.linked_span_ids().is_empty());
 }
