@@ -24,6 +24,7 @@ src/
 ├── lib.rs         # AppState and module exports
 ├── config.rs      # AppConfig::from_env(), the only place that reads env vars
 ├── db.rs          # db::connect: pool acquire timeout, UTC sessions, statement_timeout
+├── telemetry.rs   # Subscriber: JSON or text lines on stdout, LOG_LEVEL filter, trace ids (ADR-012)
 ├── openapi.rs     # ApiDoc: utoipa paths, schemas, Swagger UI
 ├── api/           # Axum handlers + utoipa::path annotations. No business logic.
 │   ├── mod.rs     # build_router: routes + request guard + tracing + CORS (used by main.rs and tests)
@@ -46,7 +47,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 | Task | Command |
 |---|---|
 | Start the database and Kafka | `docker compose up -d event-db kafka` |
-| Run the service | `cargo run` (needs `.env`, copy from `.env.example`) |
+| Run the service | `cargo run` (needs `.env`, copy from `.env.example`; `LOG_FORMAT=text` for readable logs) |
 | Format | `cargo fmt --all` |
 | Lint (CI) | `cargo fmt --all -- --check && cargo lint` (or `npm run lint`) |
 | Test (CI) | `cargo test` (needs `event-db` running; see ADR-011) |

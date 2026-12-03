@@ -36,7 +36,7 @@
 
 `config.rs` validates `LOG_LEVEL` by parsing it with `EnvFilter::builder().parse(..)`, the same call `telemetry` uses later. So exactly the strings that build a filter pass. An empty value is refused first, as for the other string variables. Problems go into the existing `Reader::problems`, so one refusal names every invalid variable.
 
-Values that `EnvFilter` accepts are accepted, including ones that are probably typos. A bare word such as `verbose` is read as a target name: it enables every level for a target called `verbose` and leaves everything else at `ERROR`. This matches how `RUST_LOG` behaves, and ADR-012 documents it.
+Values that `EnvFilter` accepts are accepted, including ones that are probably typos. A bare word such as `verbose` is read as a target name: it enables every level for a target called `verbose` and turns everything else off, `ERROR` included. This matches how `RUST_LOG` behaves, and ADR-012 documents it.
 
 *Alternative:* a stricter grammar of our own (only `level` or `target=level`) that refuses `verbose`. Rejected to keep the full directive syntax the issue asks for, span and field filters included.
 
@@ -125,7 +125,7 @@ The middleware never touches headers other than `traceparent`/`tracestate`, nor 
 ## Risks / Trade-offs
 
 - **SQL statements stay at `INFO`, so Loki gets several lines a second from the relay's polling alone.** Each line now carries its request's `trace_id` when written inside one, which helps reading a request. → If the volume is a problem, set `LOG_LEVEL=info,sqlx=warn` in Shrine. Changing SeaORM's statement level can be its own ticket.
-- **A typo in `LOG_LEVEL` can be accepted.** `verbose` is a valid target directive and leaves the service logging only `ERROR`. → ADR-012 and `.env.example` give the syntax with examples. The refusal still catches unknown levels after `=` and malformed directives.
+- **A typo in `LOG_LEVEL` can be accepted.** `verbose` is a valid target directive and leaves the service writing no lines at all. → ADR-012 and `.env.example` give the syntax with examples. The refusal still catches unknown levels after `=` and malformed directives.
 
 - **Context activation behaves differently than expected.** For example, the ids might be missing in a line inside a nested span, or across an `.await`. → The tests check lines written by the middleware and by a service (`warn!` from a handler path) inside the request. If activation is not reliable, the formatter falls back to walking the span scope with `FmtContext::lookup_current`, and the spec does not change.
 - **Output switches from text to JSON (BREAKING).** Anyone grepping today's text lines in Loki must switch to `| json`. → No alert or dashboard reads them yet (the platform follow-ups in #56 come later). Locally, `LOG_FORMAT=text` restores readable lines.

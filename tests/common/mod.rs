@@ -5,6 +5,7 @@ pub mod auth;
 pub mod db;
 pub mod fixtures;
 pub mod kafka;
+pub mod logs;
 pub mod venue_stub;
 
 use std::sync::Arc;

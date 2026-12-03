@@ -12,6 +12,7 @@ pub mod model;
 pub mod openapi;
 pub mod repository;
 pub mod service;
+pub mod telemetry;
 
 #[derive(Clone)]
 pub struct AppState {

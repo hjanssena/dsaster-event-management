@@ -1,6 +1,5 @@
 use std::sync::Arc;
-use tracing::{Level, error, info};
-use tracing_subscriber::FmtSubscriber;
+use tracing::{error, info};
 
 use eventManagement_api::{
     AppState, api,
@@ -12,18 +11,16 @@ use eventManagement_api::{
         EventService, Hs256TokenVerifier, HttpVenueClient, TokenVerifier, VenueClient,
         event_publisher::KafkaPublisher, outbox_relay, publish_job, resilience::Resilience,
     },
+    telemetry,
 };
 
 #[tokio::main]
 async fn main() {
-    // 1. Inicializar Logs (Tracing)
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("Falló al configurar tracing");
-
-    // 2. Cargar Configuración (.env)
+    // 1. Configuration (.env). A refusal is printed before logging exists.
     let config = AppConfig::from_env();
+
+    // 2. Logs on stdout and trace context (ADR-012), kept for the whole process
+    let _telemetry = telemetry::init(&config.log);
 
     info!("Conectando a la base de datos principal...");
     let event_db = db::connect(&config.database_url, &config.db)

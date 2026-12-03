@@ -23,7 +23,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 2. JSON logs with trace ids
 
-- [ ] 2.1 Add the tracing crates and build the subscriber, then use it in `main.rs`.
+- [x] 2.1 Add the tracing crates and build the subscriber, then use it in `main.rs`.
   - **Crates:** `opentelemetry` 0.33, `opentelemetry_sdk` 0.33, `tracing-opentelemetry` 0.34 and `opentelemetry-http` 0.33. Run `cargo build` to update `Cargo.lock`, never by hand.
   - **`src/telemetry.rs`** (design §2–§4):
     - `subscriber`, `init` and `Telemetry`
