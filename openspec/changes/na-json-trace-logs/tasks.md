@@ -52,7 +52,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 3. Request span and request logs
 
-- [ ] 3.1 Add `src/api/request_trace.rs` (design §5) and `pub fn api::layers(router, &HttpConfig)`, which applies the request guard, `request_trace` and `CorsLayer` in that order.
+- [x] 3.1 Add `src/api/request_trace.rs` (design §5) and `pub fn api::layers(router, &HttpConfig)`, which applies the request guard, `request_trace` and `CorsLayer` in that order.
   - `build_router` uses `layers` and no longer uses `TraceLayer`.
   - Verify with `tests/observability_test.rs`, one test per scenario:
     - `observability-traces`:

@@ -600,6 +600,14 @@ Event Service logged plain text at a fixed `INFO`, with no trace id. It ignored 
   - A directive that does not parse refuses the start, for example `info,sqlx=loud` (unknown level) or `[`.
   - A bare word is a target name, not a level: `LOG_LEVEL=verbose` is accepted and writes nothing at all except records from a target called `verbose`.
 - **`LOG_LEVEL` filters log lines, never spans.** The line layer and the span layer have their own filters, so a quiet level keeps every request's trace. Spans are traced from `INFO` up.
+- **Each request runs in a server span that continues Traefik's trace.**
+  - The span reads W3C `traceparent`/`tracestate` with a local `TraceContextPropagator`, not the global one, so no code depends on process-wide state. A missing or invalid `traceparent` starts a new trace.
+  - The sampler is `ParentBased(AlwaysOn)`, as Traefik samples every request. A caller that did not sample still gets its trace id in our lines.
+  - The span records the method, the route template (`http.route`), the status, and an error status on `5xx`. Spans are not exported yet (#51).
+- **Each request logs `request received`** (method, route) **and `request completed`** (status, `duration_ms`).
+  - `completed` is at `INFO`, or `ERROR` for a `5xx`, including a request cut at `HTTP_REQUEST_TIMEOUT_MS`. A request that matched no route has no `route`.
+  - The raw path, the query string, headers other than `traceparent`/`tracestate`, and bodies are never logged, so the `Authorization` header cannot reach a line.
+  - `/health` is logged at `DEBUG` and its span is not traced, so the platform's health checks write nothing at the default level and never reach Tempo.
 - **SQL statements keep SeaORM's level, `INFO`.** sqlx logs each statement's SQL text with `$n` placeholders, never its bound values. Set `LOG_LEVEL=info,sqlx=warn` to leave them out.
 
 ### Consequences
@@ -612,4 +620,5 @@ Event Service logged plain text at a fixed `INFO`, with no trace id. It ignored 
 
 - **Logs over OTLP to Alloy.** Rejected: stdout already reaches Loki, and OTLP logs would duplicate them. They would also be lost whenever the collector is down.
 - **`tracing-subscriber`'s JSON formatter.** Rejected: it nests span data under `span`/`spans` and cannot write the OpenTelemetry ids as top-level keys, which the Loki derived field needs.
+- **tower-http's `TraceLayer`.** Replaced by a small Axum middleware: the level depends on both the route and the status, and the parent context must be set when the span is created.
 - **A stricter `LOG_LEVEL` grammar that refuses `verbose`.** Rejected to keep the full `RUST_LOG` syntax, span and field filters included.
