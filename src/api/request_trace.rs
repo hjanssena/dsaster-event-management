@@ -81,7 +81,9 @@ pub async fn request_trace(request: Request, next: Next) -> Response {
         let status = response.status();
 
         let span = Span::current();
-        span.record("http.response.status_code", status.as_u16());
+        // An i64, so the exported attribute is an integer as the HTTP semantic
+        // conventions require; a later-recorded u16 is exported as a string.
+        span.record("http.response.status_code", i64::from(status.as_u16()));
         if status.is_server_error() {
             span.record("otel.status_code", "error");
         }

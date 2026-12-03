@@ -22,7 +22,7 @@ The service also stops abruptly: `axum::serve` has no graceful shutdown, so a de
   The endpoint must be an `http://` URL. Sizes and durations are positive integers, and the batch size must not exceed the queue size. The last two variables are not in the issue: AGENTS.md requires every limit to be a variable.
 - **Export retries follow ADR-008.** A failed export is retried with `RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY_MS` and `RETRY_MAX_DELAY_MS`, like every other outgoing call.
 - **Explicit settings only.** The OpenTelemetry SDK's own variables have no effect. That covers the sampler, `OTEL_SDK_DISABLED`, the batch processor, resource attributes, span limits, and the per-signal endpoint, timeout and protocol.
-  - Two exceptions are read by the exporter crate itself and cannot be turned off: `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION`. ADR-012 documents them.
+  - One exception is read by the exporter crate itself and cannot be turned off: `OTEL_EXPORTER_OTLP_HEADERS`. ADR-012 documents it. (`OTEL_EXPORTER_OTLP_COMPRESSION` is read too, but no compression is compiled in and the exporter ignores one it cannot do.)
 - **Sampler `ParentBased(AlwaysOn)`,** unchanged from #50, as Traefik samples at 100%. A caller that did not sample is not exported.
 - **The server span is specified and tested.** It covers the name `<METHOD> <route>`, kind server, method, route, status, the parent from `traceparent`, and an error status on 5xx. #50 built it but couldn't test it without an export.
 - **No impact on requests.** A collector that is down, slow or failing changes no response and no response time. Spans wait in a bounded queue, and new spans are dropped while it is full.
@@ -58,7 +58,7 @@ The service also stops abruptly: `axum::serve` has no graceful shutdown, so a de
   - `opentelemetry-otlp` 0.33, with default features off and `http-proto`, `reqwest-blocking-client` and `trace` on. It's the OTLP exporter matching our `opentelemetry` 0.33.
     - The issue names `reqwest-client` (async). The crate's docs say not to use an async client with the SDK's default batch processor, which exports on its own thread outside Tokio. So this uses the blocking client, which the crate builds on its own thread.
     - It brings `reqwest` 0.13 alongside our `reqwest` 0.12, so two versions are compiled. TLS is not enabled for it, which is why the endpoint must be `http://`.
-  - The `internal-logs` feature of `opentelemetry` and `opentelemetry_sdk`, so export failures reach our logs.
+  - The `internal-logs` feature of `opentelemetry`, `opentelemetry_sdk` and `opentelemetry-otlp`, so export failures reach our logs.
   - Dev-dependencies `opentelemetry-proto` 0.33 (`gen-tonic-messages`, `trace`) and `prost` 0.14: the stub collector decodes real OTLP requests with them.
 - **Tests:**
   - New: `tests/common/otlp_stub.rs`, `tests/trace_export_test.rs`, `tests/trace_export_env_test.rs`, and `tests/shutdown_test.rs`.

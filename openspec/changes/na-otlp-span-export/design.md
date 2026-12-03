@@ -24,7 +24,7 @@
   - `opentelemetry-otlp`:
     - Endpoint, timeout and protocol fall back to `OTEL_EXPORTER_OTLP(_TRACES)_*` only when they are not set in code.
     - Headers from `OTEL_EXPORTER_OTLP(_TRACES)_HEADERS` are always merged in.
-    - Compression falls back to `OTEL_EXPORTER_OTLP(_TRACES)_COMPRESSION` when not set in code, and the code can't set "none".
+    - Compression falls back to `OTEL_EXPORTER_OTLP(_TRACES)_COMPRESSION` when not set in code, but a compression whose feature is not compiled in is ignored with a warning. With neither `gzip-http` nor `zstd-http`, it has no effect.
 - **The default `BatchSpanProcessor`** runs on its own OS thread and calls the exporter with `futures_executor::block_on`.
   - The `opentelemetry-otlp` docs require `reqwest-blocking-client` with it. The crate builds that client on a thread of its own, so building it inside Tokio is safe.
   - The processor drops new spans while its queue is full, and logs that once.
@@ -81,7 +81,7 @@ The tracer provider is built in a `tracer_provider(&TraceExportConfig, &RetryCon
     - `.with_timeout(OTEL_EXPORTER_OTLP_TIMEOUT_MS)`
     - `.with_retry_policy(..)` from `RetryConfig`: `max_retries = RETRY_MAX_ATTEMPTS - 1`, `initial_delay = RETRY_BASE_DELAY_MS`, `max_delay = RETRY_MAX_DELAY_MS`, and `max_jitter = RETRY_BASE_DELAY_MS`. The exporter can't do the full jitter ADR-008 uses, so this keeps the jitter in the same order as the first wait.
   - Processor: `BatchSpanProcessor::builder(exporter)` with a `BatchConfigBuilder` whose `scheduled_delay`, `max_queue_size` and `max_export_batch_size` are all set from our variables. Setting all three makes the `OTEL_BSP_*` values it read irrelevant.
-- **If building the exporter fails:** the provider is built without a processor and an `ERROR` line names the cause, so the service still starts. This happens only through `OTEL_EXPORTER_OTLP_COMPRESSION=gzip`, which needs a feature we don't enable.
+- **If building the exporter fails:** the provider is built without a processor and an `ERROR` line names the cause, so the service still starts. The endpoint is already validated, so this only happens on an internal failure, such as the HTTP client not being built.
 
 *Why HTTP and not gRPC:* the issue and Alloy's `:4318` receiver use OTLP/HTTP. gRPC would bring in `tonic`.
 
@@ -95,6 +95,7 @@ The tracer provider is built in a `tracer_provider(&TraceExportConfig, &RetryCon
 - **`telemetry::init(log, export, retry) -> Telemetry`** calls `build` with stdout and sets the global default.
 - **`Telemetry::shutdown(self) -> Result<(), String>`** calls `provider.shutdown_with_timeout(OTEL_EXPORTER_OTLP_TIMEOUT_MS)`. That flushes the queue and stops the processor's thread.
   - It blocks, and it may wait for a collector that the same runtime serves, as in the tests. So `main.rs` calls it through `tokio::task::spawn_blocking`.
+  - Dropping `Telemetry` shuts down the same way. Otherwise the last reference to the provider would shut it down with the SDK's fixed 5 s wait.
 - **`tests/common/logs.rs`** switches to `build` with no endpoint, so the log tests keep using the production code path.
 
 ### 4. Graceful shutdown (`src/api/mod.rs`, `src/main.rs`)
@@ -109,7 +110,7 @@ The tracer provider is built in a `tracer_provider(&TraceExportConfig, &RetryCon
 
 ### 5. Failed exports in the logs
 
-`opentelemetry` and `opentelemetry_sdk` get the `internal-logs` feature. The SDK then writes its diagnostics as `tracing` events under targets `opentelemetry_sdk` and `opentelemetry-otlp`, through our subscriber and filtered by `LOG_LEVEL`. At `info`, a failed export becomes one `ERROR` line (`name: BatchSpanProcessor.ExportError`, `error`), and a full queue becomes one `WARN` line.
+`opentelemetry`, `opentelemetry_sdk` and `opentelemetry-otlp` get the `internal-logs` feature (the exporter's log macro checks the feature of the crate that expands it). The SDK then writes its diagnostics as `tracing` events under targets `opentelemetry_sdk` and `opentelemetry-otlp`, through our subscriber and filtered by `LOG_LEVEL`. At `info`, a failed export becomes a `WARN` line from the exporter (`name: Export.Failed.Exhausted`) and an `ERROR` line from the processor (`name: BatchSpanProcessor.ExportError`, `error`), and a full queue becomes one `WARN` line.
 
 These events are emitted on the processor's thread, outside any span, so they carry no trace id and can't feed back into an export. They are not part of the spec: a thread-local test subscriber can't see that thread, and the wording belongs to the SDK.
 
@@ -134,8 +135,8 @@ These events are emitted on the processor's thread, outside any span, so they ca
 ## Risks / Trade-offs
 
 - **Two `reqwest` versions (0.12 ours, 0.13 the exporter's)** mean a longer clean build and a bigger binary, but no TLS stack is added. → Moving the Venue client to 0.13 can be its own ticket.
-- **`OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION` still have an effect** (Context). → ADR-012 lists them as the exceptions. A bad compression value can't stop the service (decision 2).
-- **A collector that is down costs a blocked processor thread, not requests.** Each export can take up to `RETRY_MAX_ATTEMPTS × OTEL_EXPORTER_OTLP_TIMEOUT_MS`. Meanwhile spans fill the queue and new ones are dropped. → This is intended: telemetry is best effort. The queue size bounds memory, and the `WARN` line tells operators.
+- **`OTEL_EXPORTER_OTLP_HEADERS` still has an effect** (Context). → ADR-012 lists it as the exception.
+- **A collector that is down costs a blocked processor thread, not requests.** The exporter stops retrying once `OTEL_EXPORTER_OTLP_TIMEOUT_MS` has passed since the first attempt, so each export takes at most about twice that timeout. Meanwhile spans fill the queue and new ones are dropped. → This is intended: telemetry is best effort. The queue size bounds memory, and the `WARN` line tells operators.
 - **Shutdown can lose spans** when the collector is slower than `OTEL_EXPORTER_OTLP_TIMEOUT_MS`. → The wait is bounded on purpose, so a deploy is never held up by observability.
 - **`unsafe { set_var }` in a test.** → It is confined to a single-test binary, before any provider or thread exists.
 - **The `internal-logs` events could be noisy at `debug`.** → They are filtered by `LOG_LEVEL` like any target, and at the default `info` only warnings and errors show.

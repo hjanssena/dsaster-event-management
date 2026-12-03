@@ -21,10 +21,10 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 2. Span export
 
-- [ ] 2.1 Add the export to the tracer provider and test it against a stub collector.
+- [x] 2.1 Add the export to the tracer provider and test it against a stub collector.
   - **Crates:**
     - `opentelemetry-otlp` 0.33 with `default-features = false`, `features = ["http-proto", "reqwest-blocking-client", "trace"]`
-    - the `internal-logs` feature on `opentelemetry` and `opentelemetry_sdk`
+    - the `internal-logs` feature on `opentelemetry`, `opentelemetry_sdk` and `opentelemetry-otlp`
     - dev-dependencies `opentelemetry-proto` 0.33 (`gen-tonic-messages`, `trace`) and `prost` 0.14
     - Update `Cargo.lock` with `cargo build`.
   - **`src/telemetry.rs`** (design §2, §3):
@@ -45,7 +45,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
     - export over OTLP/HTTP protobuf, not gRPC
     - the blocking client on the SDK's thread
     - `http://` only
-    - the variables, and which SDK variables are ignored, with the headers and compression exceptions
+    - the variables, and which SDK variables are ignored, with the headers exception (compression is read but has no effect)
     - pinned span limits
     - retries per ADR-008
     - best-effort export with a bounded queue

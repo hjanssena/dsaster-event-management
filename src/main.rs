@@ -19,8 +19,9 @@ async fn main() {
     // 1. Configuration (.env). A refusal is printed before logging exists.
     let config = AppConfig::from_env();
 
-    // 2. Logs on stdout and trace context (ADR-012), kept for the whole process
-    let _telemetry = telemetry::init(&config.log);
+    // 2. Logs on stdout, trace context and span export (ADR-012), kept for the
+    //    whole process
+    let _telemetry = telemetry::init(&config.log, &config.trace_export, &config.retry);
 
     info!("Conectando a la base de datos principal...");
     let event_db = db::connect(&config.database_url, &config.db)
