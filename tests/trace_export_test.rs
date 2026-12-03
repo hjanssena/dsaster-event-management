@@ -390,3 +390,62 @@ async fn export_gives_up_after_the_configured_attempts() {
     assert!(stub.spans().is_empty());
     assert_eq!(stub.requests().len(), 2, "{:?}", stub.requests());
 }
+
+// --- Spans are flushed before exit (graceful-shutdown) -----------------------------------
+
+#[tokio::test]
+async fn shutdown_sends_the_span_of_the_last_request() {
+    let stub = OtlpStub::start();
+    let mut export = export_to(&stub.url);
+    export.interval = Duration::from_secs(60);
+    let mut exporting = exporting(&export, &fast_retry());
+
+    send(&ping_router(), request("GET", "/ping", Some(TRACEPARENT))).await;
+    assert!(stub.spans().is_empty(), "exported before the shutdown");
+    exporting.shutdown().await.unwrap();
+
+    assert!(
+        stub.spans().iter().any(|span| span.trace_id() == TRACE_ID),
+        "{:?}",
+        stub.requests()
+    );
+}
+
+#[tokio::test]
+async fn shutdown_waits_at_most_the_timeout_for_a_collector_that_does_not_answer() {
+    let stub = OtlpStub::start();
+    stub.script(&[Scripted::status(200).with_delay(Duration::from_secs(30)); 5]);
+    let mut export = export_to(&stub.url);
+    export.interval = Duration::from_secs(60);
+    export.timeout = Duration::from_millis(300);
+    let mut exporting = exporting(&export, &fast_retry());
+
+    send(&ping_router(), request("GET", "/ping", Some(TRACEPARENT))).await;
+    let started = Instant::now();
+    let _ = exporting.shutdown().await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!stub.requests().is_empty(), "no export was attempted");
+}
+
+#[tokio::test]
+async fn shutdown_returns_quickly_when_nothing_listens() {
+    let mut export = export_to("http://127.0.0.1:9");
+    export.interval = Duration::from_secs(60);
+    export.timeout = Duration::from_millis(300);
+    let mut exporting = exporting(&export, &fast_retry());
+
+    send(&ping_router(), request("GET", "/ping", Some(TRACEPARENT))).await;
+    let started = Instant::now();
+    let _ = exporting.shutdown().await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}

@@ -55,7 +55,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 3. Graceful shutdown
 
-- [ ] 3.1 Add `api::serve(listener, router, shutdown)` with `with_graceful_shutdown` (design §4).
+- [x] 3.1 Add `api::serve(listener, router, shutdown)` with `with_graceful_shutdown` (design §4).
   - In `main.rs`: `shutdown_signal()` (Ctrl-C or SIGTERM), `api::serve`, then a `shutting down` log and `Telemetry::shutdown` through `spawn_blocking`, with a failed flush logged at `WARN`.
   - Verify with `tests/shutdown_test.rs`: "Request in progress" (a 300 ms `/slow` route, the shutdown triggered mid-request, 200, and `serve` returning after it) and "No request in progress".
   - Add to `tests/trace_export_test.rs`:
@@ -66,7 +66,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 4. Integration checks
 
-- [ ] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
+- [x] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
   - Run `openspec validate na-otlp-span-export --strict`.
   - Check that `openapi.yml` is unchanged, and that only the files in proposal.md (Impact) changed.
   - Run the binary with `OTEL_EXPORTER_OTLP_ENDPOINT` set to a local listener. Send a traced request, then SIGTERM, and confirm in the log that the service flushed and exited with status 0.

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use eventManagement_api::{
     AppState, api,
@@ -20,8 +20,8 @@ async fn main() {
     let config = AppConfig::from_env();
 
     // 2. Logs on stdout, trace context and span export (ADR-012), kept for the
-    //    whole process
-    let _telemetry = telemetry::init(&config.log, &config.trace_export, &config.retry);
+    //    whole process and shut down last
+    let telemetry = telemetry::init(&config.log, &config.trace_export, &config.retry);
 
     info!("Conectando a la base de datos principal...");
     let event_db = db::connect(&config.database_url, &config.db)
@@ -95,5 +95,41 @@ async fn main() {
         .await
         .unwrap();
 
-    axum::serve(listener, app).await.unwrap();
+    // 6. Serve until SIGTERM or Ctrl-C, then let requests in progress finish
+    api::serve(listener, app, shutdown_signal())
+        .await
+        .expect("the HTTP server failed");
+
+    // 7. Send the spans still queued, waiting at most OTEL_EXPORTER_OTLP_TIMEOUT_MS.
+    //    The publish job and the outbox relay stop with the process: each run is
+    //    one transaction, so a cut run rolls back and runs again on the next start.
+    match tokio::task::spawn_blocking(move || telemetry.shutdown()).await {
+        Ok(Ok(())) => info!("stopped"),
+        Ok(Err(err)) => warn!(error = %err, "stopped without sending every span"),
+        Err(err) => warn!(error = %err, "stopped without sending every span"),
+    }
+}
+
+/// Completes on Ctrl-C or, on Unix, SIGTERM (what the platform sends on a deploy).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for Ctrl-C");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to listen for SIGTERM")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("shutting down: no new connections, finishing the requests in progress");
 }

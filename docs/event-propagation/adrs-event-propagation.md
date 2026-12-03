@@ -650,6 +650,11 @@ Spans are exported to Tempo, so a trace that Traefik starts continues into Event
 - **Export failures are logged.** The `internal-logs` feature of the OpenTelemetry crates turns their diagnostics into `tracing` events, written through our subscriber and filtered by `LOG_LEVEL` like any target (`opentelemetry_sdk`, `opentelemetry-otlp`). At the default `info`, a failed export writes a `WARN` from the exporter and an `ERROR` from the batch processor, and the first dropped span writes one `WARN`. These events come from the processor's thread, outside any request, so they carry no trace id.
 - **`http.response.status_code` is recorded as an integer**, as the HTTP semantic conventions and Tempo's span metrics expect.
 
+- **Graceful shutdown.** On SIGTERM (what the platform sends on a deploy) or Ctrl-C, in this order:
+  1. The server stops accepting connections and lets every request in progress finish. Each is still cut at `HTTP_REQUEST_TIMEOUT_MS`, so this step is bounded.
+  2. The spans still queued are sent, waiting at most `OTEL_EXPORTER_OTLP_TIMEOUT_MS`, on a blocking thread so the runtime stays free. A flush that fails or times out is logged at `WARN` and does not delay the exit further: a deploy is never held up by observability.
+  3. The process exits. The publish job and the outbox relay are not stopped first: each of their runs is one transaction, so a run cut short rolls back and runs again on the next start (ADR-003, ADR-009).
+
 Deployment: in Shrine, set `OTEL_EXPORTER_OTLP_ENDPOINT=http://observability.alloy:4318` and `OTEL_SERVICE_NAME=event-management`.
 
 Alternatives considered:

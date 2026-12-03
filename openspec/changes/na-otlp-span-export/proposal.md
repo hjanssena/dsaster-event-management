@@ -52,7 +52,9 @@ The service also stops abruptly: `axum::serve` has no graceful shutdown, so a de
       - `Telemetry::shutdown`
     - `src/api/mod.rs`: `serve(listener, router, shutdown)` with graceful shutdown
     - `src/main.rs`: a shutdown signal, then `Telemetry::shutdown` on a blocking thread
+    - `src/api/request_trace.rs`: `http.response.status_code` recorded as an integer; a later-recorded `u16` was exported as a string
     - `tests/common/logs.rs`: builds through `telemetry::build`
+    - `tests/common/mod.rs`: registers `otlp_stub`
     - `Cargo.toml` and `Cargo.lock`
 - **New crates:**
   - `opentelemetry-otlp` 0.33, with default features off and `http-proto`, `reqwest-blocking-client` and `trace` on. It's the OTLP exporter matching our `opentelemetry` 0.33.
