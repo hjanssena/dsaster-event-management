@@ -586,7 +586,7 @@ Today the tests run on `MockEventRepository`, an in-memory `HashMap` that re-imp
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-12-03 | 2026-12-02 | All (observability) |
+| Accepted, amended 2026-12-03 (twice) | 2026-12-02 | All (observability) |
 
 ### Context
 
@@ -661,3 +661,19 @@ Alternatives considered:
 
 - **The async `reqwest` client** (named in #51). Rejected: the default batch processor runs it without a Tokio reactor. The SDK's Tokio batch processor would allow it, but it is behind an experimental feature.
 - **Leaving queue and batch sizes to the SDK.** Rejected: they are limits, so they are variables (ADR-006), and the SDK would otherwise read `OTEL_BSP_*`.
+
+### Amendment - 2026-12-03 (Venue Service calls, #52)
+
+A venue save is one trace that includes every attempt to call Venue Service.
+
+- **A client span per attempt, retries included.** It is a child of the request's span, created where the attempt is made (`HttpVenueClient`), so `Resilience` is unchanged.
+  - Name: `GET /venues/{id}` or `GET /venues/{id}/map`. The template keeps the venue id and the `version` query out of span names.
+  - Attributes: `http.request.method`, `url.template`, `server.address` and `server.port` (from `VENUE_SERVICE_URL`), `peer.service=venue-service`, `http.request.resend_count` on a retry, `http.response.status_code` when Venue Service answered, and `error.type` (`timeout`, `connection`, `request` or `invalid_body`) when the attempt got no usable answer.
+  - `peer.service` lets Tempo's service graph draw the event-management → venue-service edge even while Venue Service exports no spans.
+  - The span has an error status when the attempt is retried or fails (`transient` or `failure`), and none for a final answer such as `404`. This deviates from the HTTP semantic conventions, which mark every client `4xx` as an error: here a `404` is the expected answer for an unknown venue. The status code stays on the span for queries.
+- **Each attempt sends its own trace context.** `traceparent` carries the request's trace id and sampling flag with the attempt span's id, and `tracestate` is forwarded when the trace has one. So Venue Service can continue the trace, and retries are told apart by their span ids.
+- **Each attempt is logged twice, inside its span**, so both lines carry the attempt's `span_id` and the request's `trace_id`:
+  - `venue call started` at `INFO`: `attempt` (1 for the first), `url_template`, `venue_id`.
+  - `venue call finished`: the same fields, `duration_ms`, `outcome` (`success`, `rejected`, `transient` or `failure`), `status` when Venue Service answered, and `error` when the attempt got no usable answer (the `error.type` values). It is at `INFO` for `success` and `rejected`, and at `WARN` for `transient` and `failure`.
+  - Neither line has the token, the full URL, a header or a body.
+  - They replace the `WARN` lines `Venue Service request failed: …` (whose `reqwest` text included the full URL) and `Venue Service answered <5xx>`. The `ERROR` lines for a rejected token, an unexpected `4xx` and an unreadable body stay: they name a problem an operator must fix.

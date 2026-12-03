@@ -61,6 +61,35 @@ impl Scripted {
 pub struct Received {
     pub path: String,
     pub authorization: Option<String>,
+    /// W3C trace context the client sent (ADR-012).
+    pub traceparent: Option<String>,
+    pub tracestate: Option<String>,
+}
+
+/// The parts of a `traceparent` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceParent {
+    pub trace_id: String,
+    pub span_id: String,
+    pub flags: String,
+}
+
+impl Received {
+    /// The parsed `traceparent`. Panics when it is missing or malformed.
+    pub fn trace_parent(&self) -> TraceParent {
+        let header = self
+            .traceparent
+            .as_deref()
+            .unwrap_or_else(|| panic!("no traceparent on {}", self.path));
+        let parts: Vec<&str> = header.split('-').collect();
+        assert_eq!(parts.len(), 4, "malformed traceparent {header:?}");
+        assert_eq!(parts[0], "00", "{header:?}");
+        TraceParent {
+            trace_id: parts[1].to_string(),
+            span_id: parts[2].to_string(),
+            flags: parts[3].to_string(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -202,12 +231,17 @@ pub fn test_breaker() -> BreakerConfig {
 
 /// Logs the request and answers the next scripted response, if any.
 async fn scripted_or_log(state: &StubState, path: String, headers: &HeaderMap) -> Option<Response> {
+    let header_value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
     state.received.lock().unwrap().push(Received {
         path,
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
+        authorization: header_value(header::AUTHORIZATION.as_str()),
+        traceparent: header_value("traceparent"),
+        tracestate: header_value("tracestate"),
     });
     let next = state.scripted.lock().unwrap().pop_front();
     let scripted = next?;

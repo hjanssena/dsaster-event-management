@@ -117,9 +117,11 @@ fn request_lines(logs: &LogCapture) -> (Value, Value) {
 
 /// A draft of the test organizer, and a `PUT /venue` on it that Venue Service
 /// answers with `500`: Event Service logs `WARN` and answers `503`.
+/// A venue save whose Venue Service calls all answer 503, so `Resilience` logs
+/// `venue-service did not answer after retries` at `WARN` in the request's span.
 async fn failing_venue_save(db: &TestDb) -> (Router, Request<Body>, VenueStub) {
     let stub = VenueStub::start().await;
-    stub.script(&[Scripted::status(500)]);
+    stub.script(&[Scripted::status(503); 3]);
     let app = common::app_with_venue(&db.conn, &stub.url);
     let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
     let mut request = json_request(
@@ -219,7 +221,7 @@ async fn line_written_by_a_handler_carries_the_request_ids() {
 
     let warning = capture
         .logs
-        .one("Venue Service answered 500 Internal Server Error");
+        .one("venue-service did not answer after retries");
     let completed = capture.logs.one("request completed");
     assert_eq!(warning["level"], "WARN");
     assert_eq!(warning["trace_id"], TRACE_ID);
@@ -238,7 +240,7 @@ async fn quiet_level_keeps_the_trace() {
 
     let warning = capture
         .logs
-        .one("Venue Service answered 500 Internal Server Error");
+        .one("venue-service did not answer after retries");
     assert_eq!(warning["trace_id"], TRACE_ID);
     assert!(capture.logs.with_message("request received").is_empty());
 }
@@ -375,4 +377,287 @@ async fn authenticated_request_logs_no_token_secret_or_body() {
     assert!(!text.contains(&token), "token logged:\n{text}");
     assert!(!text.contains(TEST_JWT_SECRET), "secret logged:\n{text}");
     assert!(!text.contains(&name), "body logged:\n{text}");
+}
+
+// --- Venue Service calls (observability-traces, observability-logs) ----------------------
+
+/// A venue save through the real router, with Venue Service at `stub`.
+struct VenueSave {
+    _db: TestDb,
+    app: Router,
+    event_id: Uuid,
+    venue_id: Uuid,
+}
+
+async fn venue_save(stub: &VenueStub) -> VenueSave {
+    let db = TestDb::new().await;
+    let app = common::app_with_venue(&db.conn, &stub.url);
+    let event_id = insert(&db.conn, draft(ORGANIZER_ID)).await.id;
+    let venue_id = Uuid::new_v4();
+    stub.add_fixture_venue(venue_id);
+    VenueSave {
+        _db: db,
+        app,
+        event_id,
+        venue_id,
+    }
+}
+
+impl VenueSave {
+    /// `PUT /venue` with these trace headers; returns the status.
+    async fn send(&self, traceparent: Option<&str>, tracestate: Option<&str>) -> StatusCode {
+        let mut request = json_request(
+            "PUT",
+            &format!("/api/v1/events/{}/venue", self.event_id),
+            Some(&organizer_bearer(ORGANIZER_ID)),
+            None,
+            &json!({"venue_id": self.venue_id, "zones": []}),
+        );
+        if let Some(value) = traceparent {
+            request
+                .headers_mut()
+                .insert("traceparent", value.parse().unwrap());
+        }
+        if let Some(value) = tracestate {
+            request
+                .headers_mut()
+                .insert("tracestate", value.parse().unwrap());
+        }
+        send(&self.app, request).await.0
+    }
+}
+
+#[tokio::test]
+async fn venue_requests_carry_the_trace_id_and_their_own_span_ids() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+
+    let _capture = capture_json("info");
+    assert_eq!(save.send(Some(TRACEPARENT), None).await, StatusCode::OK);
+
+    let received = stub.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    let parents: Vec<_> = received.iter().map(|r| r.trace_parent()).collect();
+    for parent in &parents {
+        assert_eq!(parent.trace_id, TRACE_ID);
+        assert_eq!(parent.flags, "01");
+        assert_ne!(parent.span_id, PARENT_SPAN_ID);
+    }
+    assert_ne!(parents[0].span_id, parents[1].span_id);
+}
+
+#[tokio::test]
+async fn venue_call_lines_carry_their_attempts_span_id() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+
+    let capture = capture_json("info");
+    assert_eq!(save.send(Some(TRACEPARENT), None).await, StatusCode::OK);
+
+    let started = capture.logs.with_message("venue call started");
+    let finished = capture.logs.with_message("venue call finished");
+    let received = stub.received();
+    assert_eq!(started.len(), 2);
+    assert_eq!(finished.len(), 2);
+    for ((request, started), finished) in received.iter().zip(&started).zip(&finished) {
+        let span_id = request.trace_parent().span_id;
+        for line in [started, finished] {
+            assert_eq!(line["trace_id"], TRACE_ID);
+            assert_eq!(line["span_id"], span_id.as_str());
+        }
+    }
+}
+
+#[tokio::test]
+async fn retried_venue_request_has_a_new_span_id() {
+    let stub = VenueStub::start().await;
+    stub.script(&[Scripted::status(503)]);
+    let save = venue_save(&stub).await;
+
+    let _capture = capture_json("info");
+    assert_eq!(save.send(Some(TRACEPARENT), None).await, StatusCode::OK);
+
+    let received = stub.received();
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert_eq!(received[0].path, received[1].path);
+    let (first, retry) = (received[0].trace_parent(), received[1].trace_parent());
+    assert_eq!(first.trace_id, TRACE_ID);
+    assert_eq!(retry.trace_id, TRACE_ID);
+    assert_ne!(first.span_id, retry.span_id);
+}
+
+#[tokio::test]
+async fn venue_requests_keep_an_unsampled_callers_decision() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+
+    let _capture = capture_json("info");
+    let unsampled = format!("00-{TRACE_ID}-{PARENT_SPAN_ID}-00");
+    assert_eq!(save.send(Some(&unsampled), None).await, StatusCode::OK);
+
+    for received in stub.received() {
+        let parent = received.trace_parent();
+        assert_eq!(parent.trace_id, TRACE_ID);
+        assert_eq!(parent.flags, "00");
+    }
+}
+
+#[tokio::test]
+async fn venue_requests_carry_the_trace_state() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+
+    let _capture = capture_json("info");
+    assert_eq!(
+        save.send(Some(TRACEPARENT), Some("vendor=value")).await,
+        StatusCode::OK
+    );
+
+    let received = stub.received();
+    assert_eq!(received.len(), 2);
+    for request in received {
+        assert_eq!(request.tracestate.as_deref(), Some("vendor=value"));
+    }
+}
+
+/// The `venue call started` and `venue call finished` lines, in order.
+fn venue_lines(logs: &LogCapture) -> (Vec<Value>, Vec<Value>) {
+    (
+        logs.with_message("venue call started"),
+        logs.with_message("venue call finished"),
+    )
+}
+
+#[tokio::test]
+async fn successful_venue_save_logs_two_attempts_at_info() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+
+    let capture = capture_json("info");
+    assert_eq!(save.send(None, None).await, StatusCode::OK);
+
+    let (started, finished) = venue_lines(&capture.logs);
+    let templates = ["/venues/{id}", "/venues/{id}/map"];
+    assert_eq!(started.len(), 2);
+    assert_eq!(finished.len(), 2);
+    for ((started, finished), template) in started.iter().zip(&finished).zip(templates) {
+        for line in [started, finished] {
+            assert_eq!(line["level"], "INFO");
+            assert_eq!(line["attempt"], 1);
+            assert_eq!(line["url_template"], template);
+            assert_eq!(line["venue_id"], save.venue_id.to_string());
+        }
+        assert_eq!(finished["outcome"], "success");
+        assert_eq!(finished["status"], 200);
+        assert!(finished.get("error").is_none(), "{finished}");
+        assert!(finished["duration_ms"].is_u64(), "{finished}");
+    }
+}
+
+#[tokio::test]
+async fn retry_after_503_logs_both_attempts() {
+    let stub = VenueStub::start().await;
+    stub.script(&[Scripted::status(503)]);
+    let save = venue_save(&stub).await;
+
+    let capture = capture_json("info");
+    assert_eq!(save.send(None, None).await, StatusCode::OK);
+
+    let (started, finished) = venue_lines(&capture.logs);
+    let venue: Vec<_> = finished
+        .iter()
+        .filter(|line| line["url_template"] == "/venues/{id}")
+        .collect();
+    assert_eq!(started.len(), 3);
+    assert_eq!(venue.len(), 2);
+    assert_eq!(venue[0]["level"], "WARN");
+    assert_eq!(venue[0]["attempt"], 1);
+    assert_eq!(venue[0]["outcome"], "transient");
+    assert_eq!(venue[0]["status"], 503);
+    assert_eq!(venue[1]["level"], "INFO");
+    assert_eq!(venue[1]["attempt"], 2);
+    assert_eq!(venue[1]["outcome"], "success");
+}
+
+#[tokio::test]
+async fn venue_service_without_an_answer_logs_connection_errors() {
+    let db = TestDb::new().await;
+    let app = common::app_with_venue(&db.conn, common::NO_VENUE_SERVICE);
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+
+    let capture = capture_json("info");
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PUT",
+            &format!("/api/v1/events/{}/venue", event.id),
+            Some(&organizer_bearer(ORGANIZER_ID)),
+            None,
+            &json!({"venue_id": Uuid::new_v4(), "zones": []}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (_, finished) = venue_lines(&capture.logs);
+    assert_eq!(finished.len(), 3, "one line per attempt");
+    for line in finished {
+        assert_eq!(line["level"], "WARN");
+        assert_eq!(line["outcome"], "transient");
+        assert_eq!(line["error"], "connection");
+        assert!(line.get("status").is_none(), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn final_answer_is_logged_at_info_as_rejected() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+    stub.script(&[Scripted::status(404)]);
+
+    let capture = capture_json("info");
+    assert_eq!(
+        save.send(None, None).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let (_, finished) = venue_lines(&capture.logs);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["level"], "INFO");
+    assert_eq!(finished[0]["outcome"], "rejected");
+    assert_eq!(finished[0]["status"], 404);
+}
+
+#[tokio::test]
+async fn server_error_is_logged_at_warn_as_failure_and_not_retried() {
+    let stub = VenueStub::start().await;
+    let save = venue_save(&stub).await;
+    stub.script(&[Scripted::status(500)]);
+
+    let capture = capture_json("info");
+    assert_eq!(save.send(None, None).await, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (started, finished) = venue_lines(&capture.logs);
+    assert_eq!(started.len(), 1, "not retried");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["level"], "WARN");
+    assert_eq!(finished[0]["outcome"], "failure");
+    assert_eq!(finished[0]["status"], 500);
+}
+
+#[tokio::test]
+async fn venue_save_never_logs_the_token() {
+    let stub = VenueStub::start().await;
+    stub.script(&[Scripted::status(503)]);
+    let save = venue_save(&stub).await;
+    let token = organizer_bearer(ORGANIZER_ID);
+    let bare = token.trim_start_matches("Bearer ").to_string();
+
+    let capture = capture_json("trace");
+    assert_eq!(save.send(Some(TRACEPARENT), None).await, StatusCode::OK);
+
+    let text = capture.logs.text();
+    assert!(text.contains("venue call finished"), "{text}");
+    assert!(!text.contains(&bare), "token logged:\n{text}");
+    assert!(!text.contains("version="), "full URL logged:\n{text}");
 }

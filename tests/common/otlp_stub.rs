@@ -30,6 +30,8 @@ pub use super::venue_stub::Scripted;
 pub const STATUS_CODE_ERROR: i32 = 2;
 /// The OTLP kind of a server span.
 pub const SPAN_KIND_SERVER: i32 = 2;
+/// The OTLP kind of a client span.
+pub const SPAN_KIND_CLIENT: i32 = 3;
 
 /// A request the stub received, on any path.
 #[derive(Debug, Clone)]
@@ -83,6 +85,20 @@ impl ReceivedSpan {
             any_value::Value::IntValue(value) => Some(*value),
             _ => None,
         }
+    }
+
+    /// Every attribute value, as text, to look for what must never be there.
+    pub fn attribute_texts(&self) -> Vec<String> {
+        self.span
+            .attributes
+            .iter()
+            .filter_map(|kv| kv.value.as_ref()?.value.as_ref())
+            .map(|value| format!("{value:?}"))
+            .collect()
+    }
+
+    pub fn span_id(&self) -> String {
+        hex(&self.span.span_id)
     }
 
     /// The span's status code: `0` unset, `1` ok, `2` error.
