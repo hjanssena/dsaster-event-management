@@ -1,4 +1,4 @@
-//! Service configuration (ADR-006, ADR-008).
+//! Service configuration (ADR-006, ADR-008, ADR-012).
 //!
 //! This is the only module that reads environment variables. Every duration,
 //! size and limit has a documented default and must be a positive integer;
@@ -24,6 +24,26 @@ pub struct AppConfig {
     pub outbox: OutboxConfig,
     pub kafka: KafkaConfig,
     pub idempotency: IdempotencyConfig,
+    pub log: LogConfig,
+}
+
+/// What the service writes to stdout (ADR-012).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogConfig {
+    /// `LOG_FORMAT`: `json` (default) or `text`, without regard to case.
+    pub format: LogFormat,
+    /// `LOG_LEVEL`: a `tracing` filter directive in the syntax `RUST_LOG` uses,
+    /// such as `info` or `warn,eventManagement_api=debug`. Already validated.
+    pub level: String,
+}
+
+/// The format of each log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogFormat {
+    /// One JSON object per line, for Loki.
+    Json,
+    /// Human-readable lines for local runs.
+    Text,
 }
 
 /// Token verification (ADR-007).
@@ -245,6 +265,37 @@ impl<F: Fn(&str) -> Option<String>> Reader<F> {
         }
     }
 
+    /// `json` or `text`, without regard to case.
+    fn log_format(&mut self, name: &str) -> LogFormat {
+        let Some(raw) = (self.lookup)(name) else {
+            return LogFormat::Json;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" => LogFormat::Json,
+            "text" => LogFormat::Text,
+            _ => {
+                self.problems
+                    .push(format!("{name} must be json or text, got {raw:?}"));
+                LogFormat::Json
+            }
+        }
+    }
+
+    /// A `tracing` filter directive, checked by building the same filter the
+    /// service uses. `RUST_LOG` is never read.
+    fn log_level(&mut self, name: &str, default: &str) -> String {
+        let level = self.string(name, default);
+        match tracing_subscriber::EnvFilter::builder().parse(&level) {
+            Ok(_) => level,
+            Err(err) => {
+                self.problems.push(format!(
+                    "{name} must be a filter directive such as info or warn,eventManagement_api=debug, got {level:?}: {err}"
+                ));
+                default.to_string()
+            }
+        }
+    }
+
     fn millis(&mut self, name: &str, default: u64) -> Duration {
         Duration::from_millis(self.positive(name, default))
     }
@@ -358,6 +409,10 @@ impl AppConfig {
             },
             idempotency: IdempotencyConfig {
                 key_ttl: r.hours("IDEMPOTENCY_KEY_TTL_HOURS", 24),
+            },
+            log: LogConfig {
+                format: r.log_format("LOG_FORMAT"),
+                level: r.log_level("LOG_LEVEL", "info"),
             },
         };
 
@@ -495,6 +550,68 @@ mod tests {
         assert_eq!(config.idempotency.key_ttl, Duration::from_secs(24 * 3600));
         assert_eq!(config.server_addr, "0.0.0.0:3000");
         assert_eq!(config.http.public_base_path, "");
+        assert_eq!(config.log.format, LogFormat::Json);
+        assert_eq!(config.log.level, "info");
+    }
+
+    // --- LOG_FORMAT and LOG_LEVEL (observability-logs) ---------------------------
+
+    #[test]
+    fn log_format_and_level_are_read() {
+        let config = load(&[
+            DB,
+            ("LOG_FORMAT", "TEXT"),
+            ("LOG_LEVEL", "warn,eventManagement_api=debug"),
+        ])
+        .unwrap();
+        assert_eq!(config.log.format, LogFormat::Text);
+        assert_eq!(config.log.level, "warn,eventManagement_api=debug");
+        assert_eq!(
+            load(&[DB, ("LOG_FORMAT", "json")]).unwrap().log.format,
+            LogFormat::Json
+        );
+    }
+
+    #[test]
+    fn unknown_log_format_is_named() {
+        let problems = problems(&[DB, ("LOG_FORMAT", "xml")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("LOG_FORMAT"), "{problems:?}");
+    }
+
+    #[test]
+    fn unknown_level_for_a_target_is_named() {
+        let problems = problems(&[DB, ("LOG_LEVEL", "info,sqlx=loud")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("LOG_LEVEL"), "{problems:?}");
+    }
+
+    #[test]
+    fn malformed_log_level_is_named() {
+        let problems = problems(&[DB, ("LOG_LEVEL", "[")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("LOG_LEVEL"), "{problems:?}");
+    }
+
+    #[test]
+    fn empty_log_level_is_named() {
+        let problems = problems(&[DB, ("LOG_LEVEL", "")]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("LOG_LEVEL"), "{problems:?}");
+    }
+
+    #[test]
+    fn invalid_log_format_and_level_are_both_named() {
+        let problems = problems(&[DB, ("LOG_FORMAT", "xml"), ("LOG_LEVEL", "info,sqlx=loud")]);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("LOG_FORMAT")));
+        assert!(problems.iter().any(|p| p.contains("LOG_LEVEL")));
+    }
+
+    #[test]
+    fn rust_log_does_not_set_the_level() {
+        let config = load(&[DB, ("RUST_LOG", "trace")]).unwrap();
+        assert_eq!(config.log.level, "info");
     }
 
     #[test]

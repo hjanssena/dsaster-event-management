@@ -24,11 +24,13 @@ src/
 ├── lib.rs         # AppState and module exports
 ├── config.rs      # AppConfig::from_env(), the only place that reads env vars
 ├── db.rs          # db::connect: pool acquire timeout, UTC sessions, statement_timeout
+├── telemetry.rs   # Subscriber: JSON or text lines on stdout, LOG_LEVEL filter, trace ids (ADR-012)
 ├── openapi.rs     # ApiDoc: utoipa paths, schemas, Swagger UI
 ├── api/           # Axum handlers + utoipa::path annotations. No business logic.
-│   ├── mod.rs     # build_router: routes + request guard + tracing + CORS (used by main.rs and tests)
+│   ├── mod.rs     # build_router: routes + layers() (request guard, request logs, CORS); used by main.rs and tests
 │   ├── extract.rs # ApiJson/ApiPath/ApiQuery: every rejection is a JSON 400 (ADR-010)
-│   └── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
+│   ├── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
+│   └── request_trace.rs # Server span from traceparent, request received/completed logs (ADR-012)
 ├── service/       # Business rules and validation (event_rules.rs: field limits, C3/C4 checks). No HTTP types.
 │                  # Background work: publish_job.rs (ADR-003), outbox_relay.rs + event_publisher.rs (Kafka, ADR-009)
 ├── repository/    # Data access: EventRepository (SeaORM only, ADR-011), PropagationRepository (job, relay, key purge)
@@ -46,7 +48,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 | Task | Command |
 |---|---|
 | Start the database and Kafka | `docker compose up -d event-db kafka` |
-| Run the service | `cargo run` (needs `.env`, copy from `.env.example`) |
+| Run the service | `cargo run` (needs `.env`, copy from `.env.example`; `LOG_FORMAT=text` for readable logs) |
 | Format | `cargo fmt --all` |
 | Lint (CI) | `cargo fmt --all -- --check && cargo lint` (or `npm run lint`) |
 | Test (CI) | `cargo test` (needs `event-db` running; see ADR-011) |
@@ -57,7 +59,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 
 A task is done only when the format check, `cargo lint` and `cargo test` all pass. CI (`.github/workflows/validation.yml`) runs the same commands on every PR to `main` and `testing`.
 
-Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
+Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008, ADR-012). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
 
 | Variable | Default | Status | Purpose |
 |---|---|---|---|
@@ -90,6 +92,8 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Implemented | Wait for a pooled database connection |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Implemented | Longest single SQL statement |
 | `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
+| `LOG_FORMAT` | `json` | Implemented (ADR-012) | `json` (one object per line, for Loki) or `text` (readable lines for local runs) |
+| `LOG_LEVEL` | `info` | Implemented (ADR-012) | `tracing` filter directive in the `RUST_LOG` syntax (`info`, `warn,eventManagement_api=debug`). `RUST_LOG` is not read |
 
 ## Code conventions
 
@@ -126,6 +130,7 @@ Swagger UI is served at `/swagger-ui` and the JSON at `/api-docs/openapi.json`.
 - Store test data with `tests/common/fixtures.rs`: `draft`, `scheduled`, `published(organizer, days_ahead)` and `started` build valid events, `insert` writes one, and `zone` writes a zone price (optionally soft-deleted). Change fields on the returned model for other states.
 - Kafka is real: start it with `docker compose up -d kafka` and set `TEST_KAFKA_BROKERS=localhost:9092`. `tests/common/kafka.rs` gives each test its own topic (`topic()`), a publisher on it (`publisher`, or `unreachable_publisher` for an outage), and reads back what was sent (`read`, `read_extra`). Relay tests go in `tests/outbox_relay_test.rs`; publish job and key purge tests in `tests/publish_job_test.rs`.
 - Venue Service is a stub HTTP server: `common::venue_stub::VenueStub::start()` serves the recorded responses in `tests/fixtures/venue/` (`add_fixture_venue`, `add_venue`, `add_map`), answers scripted failures (`script`), and logs requests (`received`). Build the router with `common::app_with_venue(&db.conn, &stub.url)`. Client and resilience tests go in `tests/venue_client_test.rs`; venue saves in `tests/venue_pricing_test.rs`.
+- Logs are captured, not mocked: `common::logs::capture_json("info")` (or `capture(&LogConfig)`) installs the production subscriber for the test's thread and keeps what it writes; read it with `logs.lines()`, `logs.one(message)` or `logs.with_message(message)`. Keep the returned `Capture` alive while the code under test runs. Log and trace tests go in `tests/observability_test.rs`; wrap a test-only route with `api::layers(router, &http)` to get the production middleware. The test databases turn sqlx statement logging off.
 - Authoring tests go in `tests/authoring_test.rs` (create, edit, sales window, scheduling, the lock), `tests/idempotency_test.rs` (`Idempotency-Key`) and `tests/publication_test.rs` (publication and outbox rows, read with SeaORM). Build requests with `common::json_request`/`common::create_request` and send them with `common::send`. To set up an event with a venue and zones directly, use `fixtures::insert` and `fixtures::zone`.
 - Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database. Schema guarantees (checks, unique indexes, the migration round trip) go in `tests/storage_test.rs`.
 - There is no in-memory repository: every event test runs on PostgreSQL.

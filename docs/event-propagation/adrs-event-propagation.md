@@ -237,7 +237,7 @@ Every amount Event Service accepts, stores, returns or publishes is a 64-bit int
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-11-27 | 2026-11-15 | All |
+| Accepted, amended 2026-12-02 | 2026-11-15 | All |
 
 ### Context
 
@@ -259,6 +259,8 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `KAFKA_BROKERS` | `localhost:9092` | Kafka bootstrap servers |
 | `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Topic for `EventPublished` and `EventUpdated` (C6) |
 | `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
+| `LOG_FORMAT` | `json` | ADR-012: `json` (one JSON object per line, for Loki) or `text` (readable lines for local runs). Not a number |
+| `LOG_LEVEL` | `info` | ADR-012: a `tracing` filter directive in the syntax `RUST_LOG` uses, such as `info` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read. Not a number |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
@@ -278,6 +280,10 @@ Rules that define the domain are not variables: a price greater than `0`, `page 
 ### Amendment - 2026-11-27
 
 Adds `EVENT_PUBLISH_JOB_BATCH_SIZE` (ADR-003), and states that field length limits belong to the schema and the contract, not to configuration.
+
+### Amendment - 2026-12-02
+
+Adds `LOG_FORMAT` and `LOG_LEVEL` (ADR-012). They are not numbers, but they follow the same rules: read only in `src/config.rs`, documented defaults, and a refusal to start that names them with every other invalid variable.
 
 ## ADR-007 - The backend validates every identity, role and session
 
@@ -565,3 +571,54 @@ Today the tests run on `MockEventRepository`, an in-memory `HashMap` that re-imp
 - **`testcontainers`.** Rejected: it adds a crate, starts containers from inside the tests and needs the Docker socket in CI. The compose database already exists.
 - **One shared database, each test inside a transaction that rolls back.** Rejected: the code under test opens and commits its own transactions, and the lock and idempotency tests need two transactions at once.
 - **A `Clock` trait to fake time.** Rejected: the lock and the publish condition use the database clock, so a Rust clock would fake only part of the time.
+
+## ADR-012 - Logs on stdout as JSON, with the trace context Traefik starts
+
+| Status | Date | Capability |
+|---|---|---|
+| Accepted | 2026-12-02 | All (observability) |
+
+### Context
+
+On the Shrine platform, Traefik starts a W3C trace for every request and forwards `traceparent`. Alloy ships every container's stdout to Loki, and Grafana links Traefik's log lines to their trace in Tempo through their `TraceId`.
+
+Event Service logged plain text at a fixed `INFO`, with no trace id. It ignored `traceparent`, so none of its lines could be found from a trace. Epic #56 makes the service observable in slices: logs (#50), span export (#51), Venue Service calls (#52), Kafka (#53) and metrics (#54, #55).
+
+### Decision
+
+- **Logs go to stdout, not over OTLP.** Alloy already ships stdout to Loki. Sending logs over OTLP as well would store them twice.
+- **`tracing` stays the logging and span API.** OpenTelemetry joins as a `tracing` layer (`tracing-opentelemetry`), so the existing `info!`/`warn!` calls keep working and gain trace ids.
+- **One JSON object per line** (`LOG_FORMAT=json`, the default):
+  - `timestamp`: RFC 3339 in UTC, with microseconds
+  - `level`: upper case
+  - `target`, `message`
+  - the event's fields as top-level keys, keeping their JSON type
+  - `trace_id` (32 hex digits) and `span_id` (16 hex digits) when a traced span is active, and neither key otherwise
+
+  These keys are reserved: an event field with one of their names is written as `field.<name>`. `LOG_FORMAT=text` writes readable lines for local runs.
+- **`LOG_LEVEL` is a `tracing` filter directive** in the syntax `RUST_LOG` uses, such as `info` (the default), `debug` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read: configuration is explicit and read only in `src/config.rs` (ADR-006).
+  - A directive that does not parse refuses the start, for example `info,sqlx=loud` (unknown level) or `[`.
+  - A bare word is a target name, not a level: `LOG_LEVEL=verbose` is accepted and writes nothing at all except records from a target called `verbose`.
+- **`LOG_LEVEL` filters log lines, never spans.** The line layer and the span layer have their own filters, so a quiet level keeps every request's trace. Spans are traced from `INFO` up.
+- **Each request runs in a server span that continues Traefik's trace.**
+  - The span reads W3C `traceparent`/`tracestate` with a local `TraceContextPropagator`, not the global one, so no code depends on process-wide state. A missing or invalid `traceparent` starts a new trace.
+  - The sampler is `ParentBased(AlwaysOn)`, as Traefik samples every request. A caller that did not sample still gets its trace id in our lines.
+  - The span records the method, the route template (`http.route`), the status, and an error status on `5xx`. Spans are not exported yet (#51).
+- **Each request logs `request received`** (method, route) **and `request completed`** (status, `duration_ms`).
+  - `completed` is at `INFO`, or `ERROR` for a `5xx`, including a request cut at `HTTP_REQUEST_TIMEOUT_MS`. A request that matched no route has no `route`.
+  - The raw path, the query string, headers other than `traceparent`/`tracestate`, and bodies are never logged, so the `Authorization` header cannot reach a line.
+  - `/health` is logged at `DEBUG` and its span is not traced, so the platform's health checks write nothing at the default level and never reach Tempo.
+- **SQL statements keep SeaORM's level, `INFO`.** sqlx logs each statement's SQL text with `$n` placeholders, never its bound values. Set `LOG_LEVEL=info,sqlx=warn` to leave them out.
+
+### Consequences
+
+- Loki queries use `| json`, and a Loki derived field on `"trace_id":"(\w+)"` can link our lines to Tempo, as Traefik's are.
+- Lines are bigger than plain text, and the default output is no longer readable in a terminal. Locally, `LOG_FORMAT=text` restores readable lines.
+- `tracing` macros elsewhere in the code need no change. A field named like a reserved key moves to `field.<name>`.
+
+### Alternatives considered
+
+- **Logs over OTLP to Alloy.** Rejected: stdout already reaches Loki, and OTLP logs would duplicate them. They would also be lost whenever the collector is down.
+- **`tracing-subscriber`'s JSON formatter.** Rejected: it nests span data under `span`/`spans` and cannot write the OpenTelemetry ids as top-level keys, which the Loki derived field needs.
+- **tower-http's `TraceLayer`.** Replaced by a small Axum middleware: the level depends on both the route and the status, and the parent context must be set when the span is created.
+- **A stricter `LOG_LEVEL` grammar that refuses `verbose`.** Rejected to keep the full `RUST_LOG` syntax, span and field filters included.

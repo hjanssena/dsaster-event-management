@@ -1,0 +1,378 @@
+//! What Event Service logs and the trace context of its work
+//! (`observability-logs` and `observability-traces` specs, ADR-012).
+//! Each test captures the lines of the production subscriber.
+
+mod common;
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use axum::{Router, body::Body, http::Request, http::StatusCode, routing::get};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use eventManagement_api::api;
+use eventManagement_api::config::{AppConfig, HttpConfig};
+
+use common::auth::{ORGANIZER_ID, TEST_JWT_SECRET, organizer_bearer};
+use common::db::TestDb;
+use common::fixtures::{draft, insert, published};
+use common::logs::{LogCapture, capture, capture_json};
+use common::venue_stub::{Scripted, VenueStub};
+use common::{create_request, json_request, send};
+
+/// Traefik's example trace: trace id, then the caller's span id.
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const PARENT_SPAN_ID: &str = "00f067aa0ba902b7";
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+/// The log configuration Event Service reads from these variables.
+fn log_config(vars: &[(&str, &str)]) -> eventManagement_api::config::LogConfig {
+    let mut map: HashMap<&str, &str> = HashMap::from([
+        ("DATABASE_URL", "postgres://u:p@localhost/db"),
+        ("JWT_SECRET", "observability-test-secret"),
+    ]);
+    map.extend(vars.iter().copied());
+    AppConfig::from_lookup(|name| map.get(name).map(|v| v.to_string()))
+        .unwrap()
+        .log
+}
+
+// --- Log level filter ------------------------------------------------------------
+
+#[test]
+fn default_level_writes_info_and_not_debug() {
+    let capture = capture(&log_config(&[]));
+    tracing::debug!("hidden debug record");
+    tracing::info!("visible info record");
+
+    let messages: Vec<_> = capture
+        .logs
+        .lines()
+        .into_iter()
+        .map(|line| line["message"].clone())
+        .collect();
+    assert_eq!(messages, vec!["visible info record"]);
+}
+
+#[test]
+fn level_per_target() {
+    let capture = capture_json("warn,eventManagement_api=debug");
+    tracing::debug!(target: "eventManagement_api::service", "service debug record");
+    tracing::info!(target: "another_crate", "other info record");
+
+    let logs = &capture.logs;
+    assert_eq!(logs.one("service debug record")["level"], "DEBUG");
+    assert!(logs.with_message("other info record").is_empty());
+}
+
+#[test]
+fn rust_log_does_not_change_what_is_written() {
+    let capture = capture(&log_config(&[("RUST_LOG", "trace")]));
+    tracing::debug!("debug record under RUST_LOG=trace");
+    assert!(capture.logs.lines().is_empty(), "{}", capture.logs.text());
+}
+
+// --- Trace ids only inside spans -----------------------------------------------------
+
+#[test]
+fn line_outside_a_span_has_no_trace_ids() {
+    let capture = capture_json("info");
+    tracing::info!("startup record");
+
+    let line = capture.logs.one("startup record");
+    assert!(line.get("trace_id").is_none(), "{line}");
+    assert!(line.get("span_id").is_none(), "{line}");
+}
+
+// --- Helpers for request tests ------------------------------------------------------
+
+/// `method uri` with an optional `traceparent`.
+fn request(method: &str, uri: &str, traceparent: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(value) = traceparent {
+        builder = builder.header("traceparent", value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+/// A trace id: 32 lowercase hex digits, not all zero.
+fn assert_trace_id(value: &Value) -> String {
+    let id = value
+        .as_str()
+        .unwrap_or_else(|| panic!("no trace_id: {value}"));
+    assert_eq!(id.len(), 32, "{id}");
+    assert!(
+        id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "{id}"
+    );
+    assert_ne!(id, "0".repeat(32));
+    id.to_string()
+}
+
+/// The `request received` and `request completed` lines of the one request.
+fn request_lines(logs: &LogCapture) -> (Value, Value) {
+    (logs.one("request received"), logs.one("request completed"))
+}
+
+/// A draft of the test organizer, and a `PUT /venue` on it that Venue Service
+/// answers with `500`: Event Service logs `WARN` and answers `503`.
+async fn failing_venue_save(db: &TestDb) -> (Router, Request<Body>, VenueStub) {
+    let stub = VenueStub::start().await;
+    stub.script(&[Scripted::status(500)]);
+    let app = common::app_with_venue(&db.conn, &stub.url);
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let mut request = json_request(
+        "PUT",
+        &format!("/api/v1/events/{}/venue", event.id),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        &json!({"venue_id": Uuid::new_v4(), "zones": []}),
+    );
+    request
+        .headers_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    (app, request, stub)
+}
+
+// --- A request continues the caller's trace ------------------------------------------
+
+#[tokio::test]
+async fn request_from_traefik_continues_its_trace() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let uri = format!("/api/v1/events/{}", event.id);
+    let (status, _) = send(&app, request("GET", &uri, Some(TRACEPARENT))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (received, completed) = request_lines(&capture.logs);
+    for line in [&received, &completed] {
+        assert_eq!(line["trace_id"], TRACE_ID, "{line}");
+        assert_ne!(line["span_id"], PARENT_SPAN_ID, "{line}");
+        assert_eq!(line["span_id"].as_str().unwrap().len(), 16, "{line}");
+    }
+    assert_eq!(received["span_id"], completed["span_id"]);
+}
+
+#[tokio::test]
+async fn unsampled_caller_trace_is_still_continued() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let unsampled = format!("00-{TRACE_ID}-{PARENT_SPAN_ID}-00");
+    send(&app, request("GET", "/api/v1/events", Some(&unsampled))).await;
+
+    let (received, completed) = request_lines(&capture.logs);
+    assert_eq!(received["trace_id"], TRACE_ID);
+    assert_eq!(completed["trace_id"], TRACE_ID);
+}
+
+// --- A request without a valid trace context starts a new trace ----------------------
+
+#[tokio::test]
+async fn requests_without_traceparent_get_new_traces() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    send(&app, request("GET", "/api/v1/events", None)).await;
+    send(&app, request("GET", "/api/v1/events", None)).await;
+
+    let completed = capture.logs.with_message("request completed");
+    assert_eq!(completed.len(), 2);
+    let first = assert_trace_id(&completed[0]["trace_id"]);
+    let second = assert_trace_id(&completed[1]["trace_id"]);
+    assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn invalid_traceparent_is_answered_as_without_it_in_a_new_trace() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let app = common::app(&db.conn);
+    let uri = format!("/api/v1/events/{}", event.id);
+
+    let plain = send(&app, request("GET", &uri, None)).await;
+    let capture = capture_json("info");
+    let traced = send(&app, request("GET", &uri, Some("not-a-trace"))).await;
+
+    assert_eq!(traced, plain);
+    let (received, completed) = request_lines(&capture.logs);
+    let trace_id = assert_trace_id(&received["trace_id"]);
+    assert_eq!(completed["trace_id"], trace_id.as_str());
+}
+
+// --- Log lines carry the ids of their span --------------------------------------------
+
+#[tokio::test]
+async fn line_written_by_a_handler_carries_the_request_ids() {
+    let db = TestDb::new().await;
+    let (app, request, _stub) = failing_venue_save(&db).await;
+
+    let capture = capture_json("info");
+    let (status, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let warning = capture
+        .logs
+        .one("Venue Service answered 500 Internal Server Error");
+    let completed = capture.logs.one("request completed");
+    assert_eq!(warning["level"], "WARN");
+    assert_eq!(warning["trace_id"], TRACE_ID);
+    assert_eq!(warning["span_id"], completed["span_id"]);
+}
+
+// --- Log level does not decide the trace --------------------------------------------
+
+#[tokio::test]
+async fn quiet_level_keeps_the_trace() {
+    let db = TestDb::new().await;
+    let (app, request, _stub) = failing_venue_save(&db).await;
+
+    let capture = capture_json("warn");
+    send(&app, request).await;
+
+    let warning = capture
+        .logs
+        .one("Venue Service answered 500 Internal Server Error");
+    assert_eq!(warning["trace_id"], TRACE_ID);
+    assert!(capture.logs.with_message("request received").is_empty());
+}
+
+// --- Every request is logged when received and when completed ------------------------
+
+#[tokio::test]
+async fn event_read_is_logged_with_route_status_and_duration() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, published(ORGANIZER_ID, 20)).await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let uri = format!("/api/v1/events/{}?unused=query", event.id);
+    let (status, _) = send(&app, request("GET", &uri, None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (received, completed) = request_lines(&capture.logs);
+    assert_eq!(received["level"], "INFO");
+    assert_eq!(received["method"], "GET");
+    assert_eq!(received["route"], "/api/v1/events/:id");
+    assert_eq!(completed["level"], "INFO");
+    assert_eq!(completed["status"], 200);
+    assert!(completed["duration_ms"].as_u64().is_some(), "{completed}");
+
+    // The raw path and query string are never logged.
+    let text = capture.logs.text();
+    assert!(!text.contains(&event.id.to_string()), "{text}");
+    assert!(!text.contains("unused=query"), "{text}");
+}
+
+#[tokio::test]
+async fn unknown_route_is_logged_without_a_route() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let (status, _) = send(&app, request("GET", "/nope", None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (received, completed) = request_lines(&capture.logs);
+    assert!(received.get("route").is_none(), "{received}");
+    assert_eq!(received["method"], "GET");
+    assert_eq!(completed["status"], 404);
+}
+
+// --- Completed requests are logged by outcome ----------------------------------------
+
+#[tokio::test]
+async fn client_error_is_logged_at_info() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let uri = format!("/api/v1/events/{}", Uuid::new_v4());
+    let (status, _) = send(&app, request("GET", &uri, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let completed = capture.logs.one("request completed");
+    assert_eq!(completed["level"], "INFO");
+    assert_eq!(completed["status"], 404);
+}
+
+#[tokio::test]
+async fn request_cut_at_the_timeout_is_logged_at_error() {
+    let router = api::layers(
+        Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                "too late"
+            }),
+        ),
+        &HttpConfig {
+            request_timeout: Duration::from_millis(150),
+            retry_after_seconds: 2,
+            public_base_path: String::new(),
+        },
+    );
+
+    let capture = capture_json("info");
+    let (status, _) = send(&router, request("GET", "/slow", None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let completed = capture.logs.one("request completed");
+    assert_eq!(completed["level"], "ERROR");
+    assert_eq!(completed["status"], 503);
+}
+
+// --- Health checks are logged at DEBUG -----------------------------------------------
+
+#[tokio::test]
+async fn health_check_writes_nothing_at_the_default_level() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("info");
+    let (status, _) = send(&app, request("GET", "/health", Some(TRACEPARENT))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(capture.logs.text(), "");
+}
+
+#[tokio::test]
+async fn health_check_is_logged_at_debug() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+
+    let capture = capture_json("debug");
+    send(&app, request("GET", "/health", None)).await;
+
+    let (received, completed) = request_lines(&capture.logs);
+    assert_eq!(received["level"], "DEBUG");
+    assert_eq!(received["route"], "/health");
+    assert_eq!(completed["level"], "DEBUG");
+    assert_eq!(completed["status"], 200);
+}
+
+// --- Secrets are never logged ------------------------------------------------------------
+
+#[tokio::test]
+async fn authenticated_request_logs_no_token_secret_or_body() {
+    let db = TestDb::new().await;
+    let app = common::app(&db.conn);
+    let bearer = organizer_bearer(ORGANIZER_ID);
+    let token = bearer.trim_start_matches("Bearer ").to_string();
+    let name = format!("Secret Show {}", Uuid::new_v4().simple());
+
+    let capture = capture_json("trace");
+    let (status, _) = send(&app, create_request(&bearer, &json!({"name": name}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let text = capture.logs.text();
+    assert!(text.contains("request completed"), "{text}");
+    assert!(!text.contains(&token), "token logged:\n{text}");
+    assert!(!text.contains(TEST_JWT_SECRET), "secret logged:\n{text}");
+    assert!(!text.contains(&name), "body logged:\n{text}");
+}
