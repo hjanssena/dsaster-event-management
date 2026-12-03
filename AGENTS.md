@@ -94,6 +94,12 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
 | `LOG_FORMAT` | `json` | Implemented (ADR-012) | `json` (one object per line, for Loki) or `text` (readable lines for local runs) |
 | `LOG_LEVEL` | `info` | Implemented (ADR-012) | `tracing` filter directive in the `RUST_LOG` syntax (`info`, `warn,eventManagement_api=debug`). `RUST_LOG` is not read |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | Implemented (ADR-012) | OpenTelemetry collector for spans (`<endpoint>/v1/traces`, OTLP/HTTP protobuf). `http://` only. Not set: no export. In Shrine: `http://observability.alloy:4318` |
+| `OTEL_SERVICE_NAME` | `event-management` | Implemented (ADR-012) | `service.name` of exported spans |
+| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | Implemented (ADR-012) | One span export attempt, and the longest wait for the last export at shutdown |
+| `OTEL_TRACES_EXPORT_INTERVAL_MS` | `5000` | Implemented (ADR-012) | Longest wait between two span exports |
+| `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` | `2048` | Implemented (ADR-012) | Spans waiting for export; new ones are dropped while it is full |
+| `OTEL_TRACES_EXPORT_BATCH_SIZE` | `512` | Implemented (ADR-012) | Most spans per export, at most the queue size |
 
 ## Code conventions
 

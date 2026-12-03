@@ -237,7 +237,7 @@ Every amount Event Service accepts, stores, returns or publishes is a 64-bit int
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-12-02 | 2026-11-15 | All |
+| Accepted, amended 2026-12-02 and 2026-12-03 | 2026-11-15 | All |
 
 ### Context
 
@@ -261,6 +261,12 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
 | `LOG_FORMAT` | `json` | ADR-012: `json` (one JSON object per line, for Loki) or `text` (readable lines for local runs). Not a number |
 | `LOG_LEVEL` | `info` | ADR-012: a `tracing` filter directive in the syntax `RUST_LOG` uses, such as `info` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read. Not a number |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | ADR-012: OpenTelemetry collector that spans are sent to, at `<endpoint>/v1/traces`. Not set: no export. Not a number: an `http://` URL with a host, without a query |
+| `OTEL_SERVICE_NAME` | `event-management` | ADR-012: the `service.name` of every exported span. Not a number: must not be empty |
+| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | ADR-012: one span export attempt, and the longest wait for the last export at shutdown |
+| `OTEL_TRACES_EXPORT_INTERVAL_MS` | `5000` | ADR-012: longest wait between two span exports |
+| `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` | `2048` | ADR-012: spans waiting for export; new spans are dropped while it is full |
+| `OTEL_TRACES_EXPORT_BATCH_SIZE` | `512` | ADR-012: most spans in one export. Must not be greater than `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
@@ -284,6 +290,10 @@ Adds `EVENT_PUBLISH_JOB_BATCH_SIZE` (ADR-003), and states that field length limi
 ### Amendment - 2026-12-02
 
 Adds `LOG_FORMAT` and `LOG_LEVEL` (ADR-012). They are not numbers, but they follow the same rules: read only in `src/config.rs`, documented defaults, and a refusal to start that names them with every other invalid variable.
+
+### Amendment - 2026-12-03
+
+Adds the six span export variables (ADR-012). `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` keep the names the OpenTelemetry SDK uses, as the platform expects, but only `src/config.rs` reads them; the SDK's own variables have no effect. Export retries are not new variables: they use `RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY_MS` and `RETRY_MAX_DELAY_MS` (ADR-008).
 
 ## ADR-007 - The backend validates every identity, role and session
 
