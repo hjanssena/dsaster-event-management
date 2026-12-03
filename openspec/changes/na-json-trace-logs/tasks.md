@@ -78,7 +78,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 4. Integration checks
 
-- [ ] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
+- [x] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
   - Run `openspec validate na-json-trace-logs --strict`.
   - Check that `openapi.yml` is unchanged, since there is no endpoint or DTO change, and that only the files in proposal.md (Impact) changed.
   - Run `cargo run` with `LOG_FORMAT=text` and with the default, send `curl -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' localhost:3000/api/v1/events`, and confirm that the JSON lines carry that `trace_id`.
