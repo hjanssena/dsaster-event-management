@@ -101,6 +101,113 @@ async fn test_http_swagger_ui_and_assets_are_public() {
     }
 }
 
+// ==================== Swagger UI behind a path prefix (GH-48) ====================
+
+async fn body_text(response: Response) -> String {
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn test_http_swagger_ui_loads_spec_without_base_path() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/swagger-ui/swagger-initializer.js"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let script = body_text(response).await;
+    assert!(script.contains("\"/api-docs/openapi.json\""), "{script}");
+}
+
+#[tokio::test]
+async fn test_http_swagger_ui_loads_spec_under_base_path() {
+    let db = TestDb::new().await;
+    let response = common::app_with_base_path(&db.conn, "/aura")
+        .oneshot(get("/swagger-ui/swagger-initializer.js"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let script = body_text(response).await;
+    assert!(
+        script.contains("\"/aura/api-docs/openapi.json\""),
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn test_http_docs_are_public_with_base_path() {
+    let db = TestDb::new().await;
+    let app = common::app_with_base_path(&db.conn, "/aura");
+    for (path, expected_content) in [
+        ("/swagger-ui/", "Swagger UI"),
+        ("/api-docs/openapi.json", "/api/v1/events"),
+    ] {
+        let response = app.clone().oneshot(get(path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(
+            body_text(response).await.contains(expected_content),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_http_spec_has_no_servers_without_base_path() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/api-docs/openapi.json"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let spec = json(response).await;
+    assert!(spec.get("servers").is_none(), "{}", spec["servers"]);
+}
+
+#[tokio::test]
+async fn test_http_spec_names_base_path_as_server() {
+    let db = TestDb::new().await;
+    let response = common::app_with_base_path(&db.conn, "/aura")
+        .oneshot(get("/api-docs/openapi.json"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let spec = json(response).await;
+    assert_eq!(spec["servers"], serde_json::json!([{ "url": "/aura" }]));
+}
+
+#[test]
+fn test_generated_contract_has_no_servers() {
+    use utoipa::OpenApi;
+    assert!(
+        eventManagement_api::openapi::ApiDoc::openapi()
+            .servers
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_http_swagger_ui_redirect_without_base_path() {
+    let db = TestDb::new().await;
+    let response = common::app(&db.conn)
+        .oneshot(get("/swagger-ui"))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection(), "{}", response.status());
+    assert_eq!(response.headers()[header::LOCATION], "/swagger-ui/");
+}
+
+#[tokio::test]
+async fn test_http_swagger_ui_redirect_keeps_base_path() {
+    let db = TestDb::new().await;
+    let response = common::app_with_base_path(&db.conn, "/aura")
+        .oneshot(get("/swagger-ui"))
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection(), "{}", response.status());
+    assert_eq!(response.headers()[header::LOCATION], "/aura/swagger-ui/");
+}
+
 // ==================== Malformed requests (ADR-010) ====================
 
 #[tokio::test]

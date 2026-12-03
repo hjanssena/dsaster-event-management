@@ -264,6 +264,7 @@ fn guard_config() -> HttpConfig {
     HttpConfig {
         request_timeout: Duration::from_millis(TIMEOUT_MS),
         retry_after_seconds: DEFAULT_RETRY_AFTER,
+        public_base_path: String::new(),
     }
 }
 
@@ -434,6 +435,7 @@ async fn database_unavailable_reaches_the_client_as_503_with_default_retry_after
         &HttpConfig {
             request_timeout: Duration::from_secs(5),
             retry_after_seconds: DEFAULT_RETRY_AFTER,
+            public_base_path: String::new(),
         },
     );
     let response = call(router, "/query").await;

@@ -172,6 +172,7 @@ async fn legacy_mock_flag_changes_nothing() {
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
+            public_base_path: String::new(),
         },
     );
 
