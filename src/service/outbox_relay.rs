@@ -3,17 +3,18 @@
 //!
 //! A run that read rows is the root span `outbox relay`. Each row is sent in a
 //! producer span that continues the trace stored with the row and links to the
-//! run, and the message carries that span's context as headers (ADR-012).
+//! run, and the message carries that span's context as headers. Each send is
+//! logged as `kafka send started` and `kafka send finished` (ADR-012).
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::TraceContextExt;
 use tokio::task::JoinHandle;
 use tracing::field::Empty;
-use tracing::{Instrument, Span, error, info_span, warn};
+use tracing::{Instrument, Span, error, info, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::config::OutboxConfig;
@@ -99,21 +100,51 @@ async fn send_row(publisher: &dyn EventPublisher, row: &outbox::Model) -> Result
             headers,
         };
         let span = Span::current();
-        match publisher.publish(message).await {
+        info!(
+            topic,
+            key = key.as_str(),
+            outbox_id = row.id,
+            "type" = row.kind.as_str(),
+            version = row.version,
+            "kafka send started"
+        );
+        let started = Instant::now();
+        let result = publisher.publish(message).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match result {
             Ok(delivery) => {
                 span.record(
                     "messaging.destination.partition.id",
                     delivery.partition.to_string(),
                 );
                 span.record("messaging.kafka.offset", delivery.offset);
+                info!(
+                    topic,
+                    key = key.as_str(),
+                    outbox_id = row.id,
+                    "type" = row.kind.as_str(),
+                    version = row.version,
+                    outcome = "acked",
+                    partition = delivery.partition,
+                    offset = delivery.offset,
+                    duration_ms,
+                    "kafka send finished"
+                );
                 Ok(true)
             }
             Err(err) => {
                 span.record("error.type", err.code.as_str());
                 span.record("otel.status_code", "error");
                 warn!(
-                    "Outbox row {} (event {}) not sent: {}",
-                    row.id, row.event_id, err.message
+                    topic,
+                    key = key.as_str(),
+                    outbox_id = row.id,
+                    "type" = row.kind.as_str(),
+                    version = row.version,
+                    outcome = "failed",
+                    error = err.message.as_str(),
+                    duration_ms,
+                    "kafka send finished"
                 );
                 Ok(false)
             }

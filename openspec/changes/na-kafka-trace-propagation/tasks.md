@@ -35,7 +35,7 @@ Each task is one commit, with the message given, and its tests must pass before 
 
 ## 3. Send logs
 
-- [ ] 3.1 Log each Kafka send (design §7).
+- [x] 3.1 Log each Kafka send (design §7).
   - Write `kafka send started` and `kafka send finished` inside the producer span. Remove the `WARN` line `Outbox row … not sent: …`.
   - **Verify in `tests/observability_test.rs`:** "Edit then relay", "Unreachable broker" and "Payload never logged".
   - **Docs:**
@@ -45,7 +45,7 @@ Each task is one commit, with the message given, and its tests must pass before 
 
 ## 4. Integration checks
 
-- [ ] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
+- [x] 4.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
   - Run `openspec validate na-kafka-trace-propagation --strict`.
   - Check that `openapi.yml` is unchanged.
   - Run the binary against a local Kafka and OTLP listener. Edit a published event with a `traceparent`, and confirm:

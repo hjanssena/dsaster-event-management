@@ -698,4 +698,9 @@ An organizer's change reaches Kafka later than the request that made it: after `
   - A row without a stored context is sent without headers. Otherwise every such row of a batch would share the relay run's trace, and unrelated consumers would join one trace.
   - The key and value do not change, and the envelope gets no trace field: tracing never changes what a consumer stores.
 - **Consumers** (contract, consumer rule 6) extract the headers with a W3C propagator, process each message in a span of kind consumer whose parent is that context, and log `kafka message received` and `kafka message processed` (`outcome`, `duration_ms`) inside it.
+- **Each send is logged twice, inside its producer span,** so both lines carry the row's `trace_id`:
+  - `kafka send started` at `INFO`: `topic`, `key` (the event id), `outbox_id`, `type`, `version`.
+  - `kafka send finished`: the same fields, `outcome` and `duration_ms`. When `outcome` is `acked`, also `partition` and `offset`, at `INFO`. When `outcome` is `failed`, also `error`, at `WARN`.
+  - Neither line has the payload.
+  - They replace the `WARN` line `Outbox row … not sent: …`. The relay's run-level lines (`Outbox relay stopped after …`, `Outbox relay run failed: …`) stay.
 
