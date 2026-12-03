@@ -2,11 +2,12 @@
 //! latest seat map with the organizer's own bearer token, through `Resilience`
 //! (ADR-008). Every failure is a `422` the organizer can fix, or a `503`; never `500`.
 //!
-//! Each attempt, retries included, runs in a client span and sends that span's
-//! W3C trace context, so Venue Service can continue the trace (ADR-012).
+//! Each attempt, retries included, runs in a client span, sends that span's W3C
+//! trace context, so Venue Service can continue the trace, and is logged as
+//! `venue call started` and `venue call finished` (ADR-012).
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use opentelemetry::propagation::TextMapPropagator;
@@ -15,7 +16,7 @@ use reqwest::{StatusCode, header::HeaderMap, header::RETRY_AFTER};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tracing::field::Empty;
-use tracing::{Instrument, Span, error, info_span, warn};
+use tracing::{Instrument, Span, error, info, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
@@ -81,6 +82,7 @@ struct Call<'a> {
     url: &'a str,
     /// `VENUE_TEMPLATE` or `MAP_TEMPLATE`.
     template: &'static str,
+    venue_id: Uuid,
     /// The `422` message of a `404`.
     not_found: &'a str,
 }
@@ -105,12 +107,58 @@ impl<T> Attempt<T> {
         }
     }
 
-    /// Retried or failed: the span gets an error status.
+    /// Retried or failed: the span gets an error status and the line is `WARN`.
     fn is_fault(&self) -> bool {
         matches!(
             self.outcome,
             Outcome::Transient { .. } | Outcome::Failure(_)
         )
+    }
+
+    /// The `outcome` field of `venue call finished`.
+    fn outcome_name(&self) -> &'static str {
+        match self.outcome {
+            Outcome::Success(_) => "success",
+            Outcome::Rejected(_) => "rejected",
+            Outcome::Transient { .. } => "transient",
+            Outcome::Failure(_) => "failure",
+        }
+    }
+}
+
+/// `venue call finished`: `INFO` for `success` and `rejected`, `WARN` for
+/// `transient` and `failure`. Never the token, the full URL, headers or bodies.
+fn log_finished<T>(
+    attempt: &Attempt<T>,
+    number: u32,
+    template: &'static str,
+    venue_id: Uuid,
+    duration_ms: u64,
+) {
+    let outcome = attempt.outcome_name();
+    let (status, error) = (attempt.status, attempt.error);
+    if attempt.is_fault() {
+        warn!(
+            attempt = number,
+            url_template = template,
+            venue_id = %venue_id,
+            status,
+            error,
+            outcome,
+            duration_ms,
+            "venue call finished"
+        );
+    } else {
+        info!(
+            attempt = number,
+            url_template = template,
+            venue_id = %venue_id,
+            status,
+            error,
+            outcome,
+            duration_ms,
+            "venue call finished"
+        );
     }
 }
 
@@ -188,10 +236,21 @@ impl HttpVenueClient {
                     .bearer_auth(token)
                     .timeout(timeout);
 
-                let url = call.url;
-                let not_found = call.not_found;
+                let (url, template, venue_id, not_found) =
+                    (call.url, call.template, call.venue_id, call.not_found);
                 async move {
+                    info!(
+                        attempt = number,
+                        url_template = template,
+                        venue_id = %venue_id,
+                        "venue call started"
+                    );
+                    let started = Instant::now();
                     let attempt = Self::attempt::<T>(request, url, not_found).await;
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    log_finished(&attempt, number, template, venue_id, duration_ms);
+
                     let span = Span::current();
                     if let Some(status) = attempt.status {
                         span.record("http.response.status_code", i64::from(status));
@@ -241,7 +300,6 @@ impl HttpVenueClient {
         let response = match request.send().await {
             Ok(response) => response,
             Err(err) => {
-                warn!("Venue Service request failed: {err}");
                 return Attempt {
                     outcome: Outcome::Transient { retry_after: None },
                     status: None,
@@ -290,7 +348,6 @@ impl HttpVenueClient {
                 },
             ),
             status if status.is_server_error() => {
-                warn!("Venue Service answered {status}");
                 Attempt::answered(status, Outcome::Failure(unavailable()))
             }
             status => {
@@ -311,6 +368,7 @@ impl VenueClient for HttpVenueClient {
                 Call {
                     url: &url,
                     template: VENUE_TEMPLATE,
+                    venue_id,
                     not_found: &not_found,
                 },
                 token,
@@ -332,6 +390,7 @@ impl VenueClient for HttpVenueClient {
                 Call {
                     url: &url,
                     template: MAP_TEMPLATE,
+                    venue_id,
                     not_found: &not_found,
                 },
                 token,

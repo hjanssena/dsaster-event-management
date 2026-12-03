@@ -672,3 +672,8 @@ A venue save is one trace that includes every attempt to call Venue Service.
   - `peer.service` lets Tempo's service graph draw the event-management → venue-service edge even while Venue Service exports no spans.
   - The span has an error status when the attempt is retried or fails (`transient` or `failure`), and none for a final answer such as `404`. This deviates from the HTTP semantic conventions, which mark every client `4xx` as an error: here a `404` is the expected answer for an unknown venue. The status code stays on the span for queries.
 - **Each attempt sends its own trace context.** `traceparent` carries the request's trace id and sampling flag with the attempt span's id, and `tracestate` is forwarded when the trace has one. So Venue Service can continue the trace, and retries are told apart by their span ids.
+- **Each attempt is logged twice, inside its span**, so both lines carry the attempt's `span_id` and the request's `trace_id`:
+  - `venue call started` at `INFO`: `attempt` (1 for the first), `url_template`, `venue_id`.
+  - `venue call finished`: the same fields, `duration_ms`, `outcome` (`success`, `rejected`, `transient` or `failure`), `status` when Venue Service answered, and `error` when the attempt got no usable answer (the `error.type` values). It is at `INFO` for `success` and `rejected`, and at `WARN` for `transient` and `failure`.
+  - Neither line has the token, the full URL, a header or a body.
+  - They replace the `WARN` lines `Venue Service request failed: …` (whose `reqwest` text included the full URL) and `Venue Service answered <5xx>`. The `ERROR` lines for a rejected token, an unexpected `4xx` and an unreadable body stay: they name a problem an operator must fix.

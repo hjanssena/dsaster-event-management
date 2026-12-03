@@ -20,7 +20,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 2. Attempt logs
 
-- [ ] 2.1 Log each attempt (design §4).
+- [x] 2.1 Log each attempt (design §4).
   - Write `venue call started` and `venue call finished` inside the attempt span, from one attempt result that also sets the span fields.
   - Remove the `WARN` lines `Venue Service request failed: …` and `Venue Service answered <status>`. Keep the `ERROR` lines.
   - **Verify in `tests/observability_test.rs`**, one test per scenario of "Every Venue Service attempt is logged when started and when finished": "Successful venue save", "Retry after 503", "No answer", "Final answer", "Server error" and "Token never logged".
@@ -30,7 +30,7 @@ Each task is one commit, with the message given. Each task's tests must pass bef
 
 ## 3. Integration checks
 
-- [ ] 3.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
+- [x] 3.1 Run `cargo fmt --all -- --check`, `cargo lint` and `cargo test` with `event-db` and `kafka` running and both test variables set. Then:
   - Run `openspec validate na-venue-call-tracing --strict`.
   - Check that `openapi.yml` is unchanged.
   - Run the binary against a stub Venue Service and a local OTLP listener. Save a venue with a `traceparent`, and confirm the four log lines with its trace id, the client spans in the export, and no token in the output.
