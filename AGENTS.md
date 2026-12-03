@@ -57,7 +57,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 
 A task is done only when the format check, `cargo lint` and `cargo test` all pass. CI (`.github/workflows/validation.yml`) runs the same commands on every PR to `main` and `testing`.
 
-Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
+Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008, ADR-012). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
 
 | Variable | Default | Status | Purpose |
 |---|---|---|---|
@@ -90,6 +90,8 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Implemented | Wait for a pooled database connection |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Implemented | Longest single SQL statement |
 | `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
+| `LOG_FORMAT` | `json` | Implemented (ADR-012) | `json` (one object per line, for Loki) or `text` (readable lines for local runs) |
+| `LOG_LEVEL` | `info` | Implemented (ADR-012) | `tracing` filter directive in the `RUST_LOG` syntax (`info`, `warn,eventManagement_api=debug`). `RUST_LOG` is not read |
 
 ## Code conventions
 

@@ -237,7 +237,7 @@ Every amount Event Service accepts, stores, returns or publishes is a 64-bit int
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-11-27 | 2026-11-15 | All |
+| Accepted, amended 2026-12-02 | 2026-11-15 | All |
 
 ### Context
 
@@ -259,6 +259,8 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `KAFKA_BROKERS` | `localhost:9092` | Kafka bootstrap servers |
 | `KAFKA_EVENTS_TOPIC` | `events.lifecycle` | Topic for `EventPublished` and `EventUpdated` (C6) |
 | `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
+| `LOG_FORMAT` | `json` | ADR-012: `json` (one JSON object per line, for Loki) or `text` (readable lines for local runs). Not a number |
+| `LOG_LEVEL` | `info` | ADR-012: a `tracing` filter directive in the syntax `RUST_LOG` uses, such as `info` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read. Not a number |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
@@ -278,6 +280,10 @@ Rules that define the domain are not variables: a price greater than `0`, `page 
 ### Amendment - 2026-11-27
 
 Adds `EVENT_PUBLISH_JOB_BATCH_SIZE` (ADR-003), and states that field length limits belong to the schema and the contract, not to configuration.
+
+### Amendment - 2026-12-02
+
+Adds `LOG_FORMAT` and `LOG_LEVEL` (ADR-012). They are not numbers, but they follow the same rules: read only in `src/config.rs`, documented defaults, and a refusal to start that names them with every other invalid variable.
 
 ## ADR-007 - The backend validates every identity, role and session
 
