@@ -17,12 +17,16 @@ use eventManagement_api::telemetry::{self, Telemetry};
 
 use common::auth::{ORGANIZER_ID, organizer_bearer};
 use common::db::TestDb;
+use common::fixtures::draft;
 use common::fixtures::{insert, published};
 use common::logs::LogCapture;
 use common::otlp_stub::{
-    OtlpStub, SPAN_KIND_SERVER, STATUS_CODE_ERROR, Scripted, export_to, fast_retry,
+    OtlpStub, ReceivedSpan, SPAN_KIND_CLIENT, SPAN_KIND_SERVER, STATUS_CODE_ERROR, Scripted,
+    export_to, fast_retry,
 };
-use common::{create_request, send};
+use common::venue_stub::VenueStub;
+use common::{create_request, json_request, send};
+use uuid::Uuid;
 
 /// Traefik's example trace: trace id, then the caller's span id.
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -448,4 +452,153 @@ async fn shutdown_returns_quickly_when_nothing_listens() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// --- Each Venue Service attempt runs in a client span ---------------------------------------
+
+/// Saves a fixture venue on a new draft through the real router, with Venue
+/// Service at `venue_url`, and returns the status and the organizer's token.
+async fn save_venue(db: &TestDb, venue_url: &str, venue_id: Uuid) -> (StatusCode, String) {
+    let event = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let token = organizer_bearer(ORGANIZER_ID);
+    let mut request = json_request(
+        "PUT",
+        &format!("/api/v1/events/{}/venue", event.id),
+        Some(&token),
+        None,
+        &json!({"venue_id": venue_id, "zones": []}),
+    );
+    request
+        .headers_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    let (status, _) = send(&common::app_with_venue(&db.conn, venue_url), request).await;
+    (status, token)
+}
+
+/// Waits for the save's server span and `count` client spans, and returns the
+/// server span and the client spans in the order they started.
+async fn venue_spans(stub: &OtlpStub, count: usize) -> (ReceivedSpan, Vec<ReceivedSpan>) {
+    let spans = stub
+        .wait_for(DELIVERY, |spans| {
+            spans.iter().any(|s| s.span.kind == SPAN_KIND_SERVER)
+                && spans
+                    .iter()
+                    .filter(|s| s.span.kind == SPAN_KIND_CLIENT)
+                    .count()
+                    >= count
+        })
+        .await;
+    let server = spans
+        .iter()
+        .find(|s| s.span.kind == SPAN_KIND_SERVER)
+        .unwrap()
+        .clone();
+    let mut clients: Vec<ReceivedSpan> = spans
+        .into_iter()
+        .filter(|s| s.span.kind == SPAN_KIND_CLIENT)
+        .collect();
+    clients.sort_by_key(|s| s.span.start_time_unix_nano);
+    (server, clients)
+}
+
+/// What every client span has, whatever the answer.
+fn assert_client_span(span: &ReceivedSpan, server: &ReceivedSpan, template: &str, token: &str) {
+    assert_eq!(span.name(), format!("GET {template}"));
+    assert_eq!(span.trace_id(), TRACE_ID);
+    assert_eq!(span.parent_span_id(), server.span_id());
+    assert_eq!(span.string("http.request.method"), Some("GET"));
+    assert_eq!(span.string("url.template"), Some(template));
+    assert_eq!(span.string("server.address"), Some("127.0.0.1"));
+    assert!(span.int("server.port").is_some_and(|port| port > 0));
+    assert_eq!(span.string("peer.service"), Some("venue-service"));
+    let bare_token = token.trim_start_matches("Bearer ");
+    for text in span.attribute_texts() {
+        assert!(!text.contains(bare_token), "token in {text}");
+        assert!(!text.contains("version="), "query in {text}");
+    }
+}
+
+#[tokio::test]
+async fn venue_save_exports_a_client_span_per_request() {
+    let db = TestDb::new().await;
+    let venue = VenueStub::start().await;
+    let venue_id = Uuid::new_v4();
+    venue.add_fixture_venue(venue_id);
+    let collector = OtlpStub::start();
+    let _exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let (status, token) = save_venue(&db, &venue.url, venue_id).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (server, clients) = venue_spans(&collector, 2).await;
+    assert_eq!(server.name(), "PUT /api/v1/events/:id/venue");
+    assert_eq!(clients.len(), 2);
+    for (span, template) in clients.iter().zip(["/venues/{id}", "/venues/{id}/map"]) {
+        assert_client_span(span, &server, template, &token);
+        assert_eq!(span.int("http.response.status_code"), Some(200));
+        assert_eq!(span.int("http.request.resend_count"), None);
+        assert_ne!(span.status_code(), STATUS_CODE_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn retried_venue_attempt_has_its_own_span() {
+    let db = TestDb::new().await;
+    let venue = VenueStub::start().await;
+    venue.script(&[Scripted::status(503)]);
+    let venue_id = Uuid::new_v4();
+    venue.add_fixture_venue(venue_id);
+    let collector = OtlpStub::start();
+    let _exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let (status, token) = save_venue(&db, &venue.url, venue_id).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (server, clients) = venue_spans(&collector, 3).await;
+    let (first, retry) = (&clients[0], &clients[1]);
+    assert_client_span(first, &server, "/venues/{id}", &token);
+    assert_client_span(retry, &server, "/venues/{id}", &token);
+    assert_eq!(first.int("http.response.status_code"), Some(503));
+    assert_eq!(first.status_code(), STATUS_CODE_ERROR);
+    assert_eq!(first.int("http.request.resend_count"), None);
+    assert_eq!(retry.int("http.response.status_code"), Some(200));
+    assert_eq!(retry.int("http.request.resend_count"), Some(1));
+    assert_ne!(retry.status_code(), STATUS_CODE_ERROR);
+}
+
+#[tokio::test]
+async fn venue_attempt_without_an_answer_has_an_error_type() {
+    let db = TestDb::new().await;
+    let collector = OtlpStub::start();
+    let _exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    let (status, token) = save_venue(&db, common::NO_VENUE_SERVICE, Uuid::new_v4()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (server, clients) = venue_spans(&collector, 3).await;
+    assert_eq!(clients.len(), 3, "one span per attempt");
+    for span in &clients {
+        assert_client_span(span, &server, "/venues/{id}", &token);
+        assert_eq!(span.string("error.type"), Some("connection"));
+        assert_eq!(span.int("http.response.status_code"), None);
+        assert_eq!(span.status_code(), STATUS_CODE_ERROR);
+    }
+}
+
+#[tokio::test]
+async fn final_answer_from_venue_service_is_not_an_error() {
+    let db = TestDb::new().await;
+    let venue = VenueStub::start().await;
+    let collector = OtlpStub::start();
+    let _exporting = exporting(&export_to(&collector.url), &fast_retry());
+
+    // An unknown venue: Venue Service answers 404.
+    let (status, token) = save_venue(&db, &venue.url, Uuid::new_v4()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (server, clients) = venue_spans(&collector, 1).await;
+    assert_eq!(clients.len(), 1);
+    assert_client_span(&clients[0], &server, "/venues/{id}", &token);
+    assert_eq!(clients[0].int("http.response.status_code"), Some(404));
+    assert_ne!(clients[0].status_code(), STATUS_CODE_ERROR);
 }
