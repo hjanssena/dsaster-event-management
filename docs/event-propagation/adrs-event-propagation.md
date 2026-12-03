@@ -586,7 +586,7 @@ Today the tests run on `MockEventRepository`, an in-memory `HashMap` that re-imp
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-12-03 (twice) | 2026-12-02 | All (observability) |
+| Accepted, amended 2026-12-03 (three times) | 2026-12-02 | All (observability) |
 
 ### Context
 
@@ -677,3 +677,15 @@ A venue save is one trace that includes every attempt to call Venue Service.
   - `venue call finished`: the same fields, `duration_ms`, `outcome` (`success`, `rejected`, `transient` or `failure`), `status` when Venue Service answered, and `error` when the attempt got no usable answer (the `error.type` values). It is at `INFO` for `success` and `rejected`, and at `WARN` for `transient` and `failure`.
   - Neither line has the token, the full URL, a header or a body.
   - They replace the `WARN` lines `Venue Service request failed: …` (whose `reqwest` text included the full URL) and `Venue Service answered <5xx>`. The `ERROR` lines for a rejected token, an unexpected `4xx` and an unreadable body stay: they name a problem an operator must fix.
+
+### Amendment - 2026-12-03 (Kafka messages, #53)
+
+An organizer's change reaches Kafka later than the request that made it: after `OUTBOX_RELAY_INTERVAL_MS`, or after a Kafka outage. The trace has to survive that wait.
+
+- **The outbox row stores its writer's trace context.**
+  - `outbox.trace_context` (migration `m20261202_000001_outbox_trace_context`) holds the W3C context of the span that wrote the row, as the propagator writes it: a JSON object of headers, `{"traceparent": "...", "tracestate": "..."}`.
+  - For an edit, that span is the request's server span. For a publish by the job, it is the job run's span.
+  - It is `NULL` when the row was written outside a trace, and for rows written before the migration.
+  - One `text` column, as the propagator's carrier, rather than a column per header: it is only ever read back whole, and it holds whatever the propagator writes.
+- **Each publish job run is the root span of a new trace,** `publish job`, with `purged` and `published`. Every run exports one span, idle or not (one per `EVENT_PUBLISH_JOB_INTERVAL_SECONDS`), because the context must exist before the run knows whether it will publish anything.
+

@@ -26,6 +26,8 @@ use common::kafka::{
     TEST_KAFKA_BROKERS, publisher, read, read_extra, test_brokers_from, topic,
     unreachable_publisher,
 };
+use common::logs::capture_json;
+use common::trace::{TRACE_ID, TRACEPARENT, stored, stored_parent, with_trace};
 use common::{json_request, send};
 
 const LEAD_DAYS: u32 = 10;
@@ -361,4 +363,57 @@ async fn edits_during_an_outage_are_delivered_in_order_when_kafka_returns() {
         versions.windows(2).all(|pair| pair[0] < pair[1]),
         "{versions:?}"
     );
+}
+
+// --- Outbox rows keep the trace context of their writer (observability-traces) ----
+
+/// `PATCH` of event `id` with these trace headers; returns the status.
+async fn traced_edit(
+    conn: &DatabaseConnection,
+    id: Uuid,
+    traceparent: &str,
+    tracestate: Option<&str>,
+) -> StatusCode {
+    let request = json_request(
+        "PATCH",
+        &format!("/api/v1/events/{id}"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        &json!({"description": "Traced edit"}),
+    );
+    send(
+        &common::app(conn),
+        with_trace(request, traceparent, tracestate),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn edit_stores_the_requests_trace_context_in_its_row() {
+    let db = TestDb::new().await;
+    let id = published_rows(&db.conn, 1).await[0];
+
+    let capture = capture_json("info");
+    assert_eq!(
+        traced_edit(&db.conn, id, TRACEPARENT, None).await,
+        StatusCode::OK
+    );
+
+    let completed = capture.logs.one("request completed");
+    let rows = all_rows(&db.conn).await;
+    let parent = stored_parent(rows.last().unwrap());
+    assert_eq!(parent.trace_id, TRACE_ID);
+    assert_eq!(completed["span_id"], parent.span_id.as_str());
+    assert_eq!(parent.flags, "01");
+}
+
+#[tokio::test]
+async fn row_written_outside_a_trace_has_no_trace_context() {
+    let db = TestDb::new().await;
+    published_rows(&db.conn, 1).await;
+
+    let rows = all_rows(&db.conn).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(stored(&rows[0]), None);
 }

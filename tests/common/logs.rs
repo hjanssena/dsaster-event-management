@@ -6,11 +6,12 @@
 //! through the router is logged on that thread.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
-use tracing::subscriber::DefaultGuard;
+use tracing::Dispatch;
+use tracing::subscriber::{DefaultGuard, NoSubscriber};
 use tracing_subscriber::fmt::MakeWriter;
 
 use eventManagement_api::config::{LogConfig, LogFormat, RetryConfig, TraceExportConfig};
@@ -33,12 +34,23 @@ pub struct Capture {
 /// thread, writing into a buffer.
 pub fn capture(log: &LogConfig) -> Capture {
     let logs = LogCapture::default();
+    keep_interest_shared();
     let (subscriber, telemetry) = telemetry::build(log, &no_export(), &one_attempt(), logs.clone());
     Capture {
         logs,
         _guard: tracing::subscriber::set_default(subscriber),
         _telemetry: telemetry,
     }
+}
+
+/// Registers a second dispatcher that lives as long as the process. While only one
+/// dispatcher is registered, tracing-core caches each callsite's interest from
+/// the subscriber of whichever thread reaches it first, so a parallel test without
+/// a capture could disable a callsite for every capture. With two, the interest
+/// combines every registered dispatcher, and a capture keeps its callsites enabled.
+fn keep_interest_shared() {
+    static ANCHOR: OnceLock<Dispatch> = OnceLock::new();
+    ANCHOR.get_or_init(|| Dispatch::new(NoSubscriber::default()));
 }
 
 /// Span export off: spans get ids but are dropped when they end.

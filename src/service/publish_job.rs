@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
-use tracing::{error, info};
+use tracing::field::Empty;
+use tracing::{Instrument, error, info, info_span};
 
 use crate::config::{IdempotencyConfig, PublishJobConfig};
 use crate::core::error::AppError;
@@ -60,15 +61,35 @@ pub fn spawn(
     })
 }
 
-/// One run: purge expired keys, then publish up to one batch.
+/// One run: purge expired keys, then publish up to one batch. The run is the root
+/// span of a new trace, which the outbox rows it writes carry (ADR-012).
 pub async fn run_once(
     repo: &PropagationRepository,
     job: &PublishJobConfig,
     idempotency: &IdempotencyConfig,
 ) -> Result<u32, AppError> {
-    let purged = repo.purge_expired_keys(ttl_hours(idempotency)).await?;
-    if purged > 0 {
-        info!("Purged {purged} expired Idempotency-Key records");
+    let span = info_span!(
+        parent: None,
+        "publish job",
+        otel.name = "publish job",
+        purged = Empty,
+        published = Empty,
+        otel.status_code = Empty,
+    );
+    let run = async {
+        let span = tracing::Span::current();
+        let purged = repo.purge_expired_keys(ttl_hours(idempotency)).await?;
+        span.record("purged", i64::try_from(purged).unwrap_or(i64::MAX));
+        if purged > 0 {
+            info!("Purged {purged} expired Idempotency-Key records");
+        }
+        let published = drain(repo, job.visibility_lead_days, job.batch_size).await?;
+        span.record("published", i64::from(published));
+        Ok(published)
+    };
+    let result = run.instrument(span.clone()).await;
+    if result.is_err() {
+        span.record("otel.status_code", "error");
     }
-    drain(repo, job.visibility_lead_days, job.batch_size).await
+    result
 }

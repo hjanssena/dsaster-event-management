@@ -7,6 +7,7 @@ pub mod fixtures;
 pub mod kafka;
 pub mod logs;
 pub mod otlp_stub;
+pub mod trace;
 pub mod venue_stub;
 
 use std::sync::Arc;
