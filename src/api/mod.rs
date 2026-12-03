@@ -15,7 +15,7 @@ use crate::openapi;
 /// so the tests exercise the same request guard, tracing and CORS as production.
 pub fn build_router(state: AppState, http: &HttpConfig) -> Router {
     let routes = Router::new()
-        .merge(openapi::swagger_ui())
+        .merge(openapi::swagger_ui(&http.public_base_path))
         .route("/health", get(health_api::health_check))
         .nest("/api/v1/events", event_api::routes())
         .nest("/events", event_api::routes()) // Compatibility alias: no new routes here
