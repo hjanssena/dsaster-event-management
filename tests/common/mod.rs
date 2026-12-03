@@ -91,6 +91,7 @@ pub fn app_with_venue(conn: &DatabaseConnection, venue_url: &str) -> Router {
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
+            public_base_path: String::new(),
         },
     )
 }
@@ -102,6 +103,20 @@ pub fn app_with(conn: &DatabaseConnection, pagination: PaginationConfig) -> Rout
         &HttpConfig {
             request_timeout: std::time::Duration::from_secs(10),
             retry_after_seconds: 2,
+            public_base_path: String::new(),
+        },
+    )
+}
+
+/// The real router behind a gateway that serves it under `base_path`
+/// (`PUBLIC_BASE_PATH`) and strips that prefix.
+pub fn app_with_base_path(conn: &DatabaseConnection, base_path: &str) -> Router {
+    api::build_router(
+        state_with(conn.clone(), PAGINATION),
+        &HttpConfig {
+            request_timeout: std::time::Duration::from_secs(10),
+            retry_after_seconds: 2,
+            public_base_path: base_path.to_string(),
         },
     )
 }

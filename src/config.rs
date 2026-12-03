@@ -62,6 +62,10 @@ pub struct HttpConfig {
     pub request_timeout: Duration,
     /// `HTTP_RETRY_AFTER_SECONDS`: `Retry-After` on a 503 when no better value is known.
     pub retry_after_seconds: u64,
+    /// `PUBLIC_BASE_PATH`: path prefix a gateway serves the service under and
+    /// strips before forwarding (e.g. `/aura`). Empty when not set. Only URLs
+    /// handed to clients use it; routes stay unprefixed.
+    pub public_base_path: String,
 }
 
 /// PostgreSQL connections (ADR-008).
@@ -222,6 +226,25 @@ impl<F: Fn(&str) -> Option<String>> Reader<F> {
         })
     }
 
+    /// An optional absolute URL path with no trailing slash, such as `/aura`.
+    /// Empty when not set.
+    fn base_path(&mut self, name: &str) -> String {
+        let Some(raw) = (self.lookup)(name) else {
+            return String::new();
+        };
+        let path_chars = raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/'));
+        if raw.starts_with('/') && !raw.ends_with('/') && path_chars {
+            raw
+        } else {
+            self.problems.push(format!(
+                "{name} must be a path that starts with '/' and does not end with '/', such as /aura, got {raw:?}"
+            ));
+            String::new()
+        }
+    }
+
     fn millis(&mut self, name: &str, default: u64) -> Duration {
         Duration::from_millis(self.positive(name, default))
     }
@@ -295,6 +318,7 @@ impl AppConfig {
             http: HttpConfig {
                 request_timeout: r.millis("HTTP_REQUEST_TIMEOUT_MS", 10_000),
                 retry_after_seconds: r.positive("HTTP_RETRY_AFTER_SECONDS", 2),
+                public_base_path: r.base_path("PUBLIC_BASE_PATH"),
             },
             db: DbConfig {
                 pool_acquire_timeout: r.millis("DB_POOL_ACQUIRE_TIMEOUT_MS", 3_000),
@@ -470,6 +494,34 @@ mod tests {
         assert_eq!(config.kafka.message_timeout, Duration::from_millis(30_000));
         assert_eq!(config.idempotency.key_ttl, Duration::from_secs(24 * 3600));
         assert_eq!(config.server_addr, "0.0.0.0:3000");
+        assert_eq!(config.http.public_base_path, "");
+    }
+
+    #[test]
+    fn public_base_path_is_read() {
+        for path in ["/aura", "/teams/aura"] {
+            let config = load(&[DB, ("PUBLIC_BASE_PATH", path)]).unwrap();
+            assert_eq!(config.http.public_base_path, path);
+        }
+    }
+
+    #[test]
+    fn invalid_public_base_path_is_rejected() {
+        for path in ["aura", "/aura/", "", "/aura?x=1"] {
+            let problems = problems(&[DB, ("PUBLIC_BASE_PATH", path)]);
+            assert_eq!(problems.len(), 1, "{path:?}: {problems:?}");
+            assert!(problems[0].contains("PUBLIC_BASE_PATH"), "{problems:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_public_base_path_is_named_with_other_problems() {
+        let problems = problems(&[
+            DB,
+            ("PUBLIC_BASE_PATH", "aura"),
+            ("RETRY_MAX_ATTEMPTS", "0"),
+        ]);
+        assert_eq!(problems.len(), 2, "{problems:?}");
     }
 
     #[test]
