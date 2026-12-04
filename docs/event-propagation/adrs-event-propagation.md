@@ -261,12 +261,13 @@ Each such value is an environment variable, read only in `src/config.rs` into `A
 | `PUBLIC_BASE_PATH` | not set | Path prefix a gateway serves the service under and strips (e.g. `/aura`); Swagger UI and the served OpenAPI spec use it for their URLs. Not a number: it must start with `/` and not end with `/` |
 | `LOG_FORMAT` | `json` | ADR-012: `json` (one JSON object per line, for Loki) or `text` (readable lines for local runs). Not a number |
 | `LOG_LEVEL` | `info` | ADR-012: a `tracing` filter directive in the syntax `RUST_LOG` uses, such as `info` or `warn,eventManagement_api=debug`. `RUST_LOG` itself is not read. Not a number |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | ADR-012: OpenTelemetry collector that spans are sent to, at `<endpoint>/v1/traces`. Not set: no export. Not a number: an `http://` URL with a host, without a query |
-| `OTEL_SERVICE_NAME` | `event-management` | ADR-012: the `service.name` of every exported span. Not a number: must not be empty |
-| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | ADR-012: one span export attempt, and the longest wait for the last export at shutdown |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | ADR-012: OpenTelemetry collector that spans (`/v1/traces`) and metrics (`/v1/metrics`) are sent to. Not set: no export and no metric reader. Not a number: an `http://` URL with a host, without a query |
+| `OTEL_SERVICE_NAME` | `event-management` | ADR-012: the `service.name` of every exported span and metric. Not a number: must not be empty |
+| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | ADR-012: one span or metric export attempt, and the longest wait for each final flush at shutdown |
 | `OTEL_TRACES_EXPORT_INTERVAL_MS` | `5000` | ADR-012: longest wait between two span exports |
 | `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` | `2048` | ADR-012: spans waiting for export; new spans are dropped while it is full |
 | `OTEL_TRACES_EXPORT_BATCH_SIZE` | `512` | ADR-012: most spans in one export. Must not be greater than `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` |
+| `OTEL_METRICS_EXPORT_INTERVAL_MS` | `60000` | ADR-012: wait between two metric exports over OTLP/HTTP |
 
 Timeouts, retries, circuit breakers and idempotency keys have their own variables, listed in ADR-008.
 
@@ -294,6 +295,10 @@ Adds `LOG_FORMAT` and `LOG_LEVEL` (ADR-012). They are not numbers, but they foll
 ### Amendment - 2026-12-03
 
 Adds the six span export variables (ADR-012). `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` keep the names the OpenTelemetry SDK uses, as the platform expects, but only `src/config.rs` reads them; the SDK's own variables have no effect. Export retries are not new variables: they use `RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY_MS` and `RETRY_MAX_DELAY_MS` (ADR-008).
+
+### Amendment - 2026-12-04
+
+Adds `OTEL_METRICS_EXPORT_INTERVAL_MS` (`60000`) for OTLP/HTTP metric export (ADR-012). Metrics share `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_TIMEOUT_MS`, and the ADR-008 retry variables.
 
 ## ADR-007 - The backend validates every identity, role and session
 
@@ -703,4 +708,25 @@ An organizer's change reaches Kafka later than the request that made it: after `
   - `kafka send finished`: the same fields, `outcome` and `duration_ms`. When `outcome` is `acked`, also `partition` and `offset`, at `INFO`. When `outcome` is `failed`, also `error`, at `WARN`.
   - Neither line has the payload.
   - They replace the `WARN` line `Outbox row … not sent: …`. The relay's run-level lines (`Outbox relay stopped after …`, `Outbox relay run failed: …`) stay.
+
+### Amendment - 2026-12-04 (Propagation health metrics, #54)
+
+Spans show what ran, not what stopped running: a stalled outbox relay or publish job produces no spans. Event Service exports propagation health, process, and build metrics so Prometheus can alert on backlog growth and track resource usage without cAdvisor.
+
+- **Export over OTLP/HTTP protobuf.** When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, a `PeriodicReader` sends metrics to `<endpoint>/v1/metrics` every `OTEL_METRICS_EXPORT_INTERVAL_MS` (default `60000`), using the same `http://`-only blocking client, `OTEL_SERVICE_NAME` resource, `OTEL_EXPORTER_OTLP_TIMEOUT_MS` timeout, and ADR-008 retry policy as span export. Alloy forwards them to Prometheus.
+- **Off when the endpoint is unset.** Without `OTEL_EXPORTER_OTLP_ENDPOINT`, no reader is created, no OTLP connection is attempted, and the gauge SQL query never runs.
+- **Metric set:**
+  - Propagation gauges, read once per export cycle in one SQL query (`PropagationRepository::health_snapshot`):
+    - `outbox.unsent`: count of unsent rows (`outbox WHERE sent_at IS NULL`).
+    - `outbox.oldest_unsent.age`: age in seconds of the oldest unsent outbox row (`0` when empty).
+    - `publish_job.due`: count of `Scheduled` events whose visibility moment has passed and `published_at IS NULL`.
+  - Publish counter:
+    - `publish_job.events.published`: incremented by `1` for each event published by `publish_job::drain`.
+  - Process and build metrics:
+    - `process.cpu.time` (`s`, `cpu.mode` = `user` | `system`), read from `/proc/self/stat` (Linux; omitted when `/proc/self` is absent).
+    - `process.memory.usage` (`By`), read from `/proc/self/status` `VmRSS` (Linux; omitted when `/proc/self` is absent).
+    - `service.info` (`1`) with attribute `service.version` set to the crate version (`CARGO_PKG_VERSION`).
+- **Cardinality rule.** No metric attribute holds an identifier (`event`, `event_id`, `organizer`, `organizer_id`, `venue`, `venue_id`, `key`, `idempotency_key`, `outbox_id`).
+- **No duplicates of Tempo span metrics.** Event Service exports no HTTP request duration histogram and no outbox sent/failed counters; Tempo derives those from spans.
+- **Graceful shutdown.** After `api::serve` finishes in-flight requests, `Metrics::shutdown` flushes the final metric batch on a blocking thread (bounded by `OTEL_EXPORTER_OTLP_TIMEOUT_MS`) alongside `Telemetry::shutdown`. Failure or timeout logs a `WARN` and never holds up exit.
 

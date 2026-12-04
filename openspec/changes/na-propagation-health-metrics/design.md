@@ -8,7 +8,7 @@
   - Owns `SdkMeterProvider` via `Metrics` (no global meter state, keeping parallel tests isolated).
   - Reuses `telemetry::retry_policy` and `telemetry::resource` so retries follow ADR-008 and `service.name` matches traces.
   - Uses `opentelemetry_otlp::MetricExporter` over `http-proto` (`reqwest-blocking-client`, `http://` only) with `PeriodicReader` running on its own OS thread.
-  - Registers one multi-instrument callback via `meter.register_callback(&[...], ...)` so each export cycle executes `health_snapshot` exactly once via `tokio::runtime::Handle::block_on`. Database errors are logged at `WARN` and skip observation for that tick.
+  - Shares a single `health_snapshot` query per export cycle across the three observable gauge callbacks via `PropagationCache`, executed via `tokio::runtime::Handle::block_on`. Database errors are logged at `WARN` and skip observation for that tick.
   - Exposes `PublishMetrics` (a lightweight cloneable handle holding `Option<Counter<u64>>`) passed into `publish_job::spawn`, `publish_job::run_once`, and `publish_job::drain`. When no endpoint is configured (or in unit tests via `PublishMetrics::noop()`), recording is a no-op.
   - Reads `/proc/self/stat` (fields `utime`/`stime` after the final `')'`, divided by `AT_CLKTCK` from `/proc/self/auxv` with fallback `100.0`) for `process.cpu.time` (`cpu.mode = "user" | "system"`) and `/proc/self/status` (`VmRSS:` kB * 1024) for `process.memory.usage`. On non-Linux hosts where `/proc/self` is absent, both readers return `None` cleanly.
   - Emits `service.info = 1` with `service.version = env!("CARGO_PKG_VERSION")`.
