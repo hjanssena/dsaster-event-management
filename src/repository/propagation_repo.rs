@@ -31,6 +31,17 @@ pub struct RelayRun {
     pub failed: bool,
 }
 
+/// Snapshot of propagation health read by one SQL query on each metric export (ADR-012).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PropagationHealth {
+    /// Rows in `outbox` with `sent_at IS NULL`.
+    pub outbox_unsent: u64,
+    /// Age in seconds of the oldest unsent outbox row (`0.0` when none are unsent).
+    pub outbox_oldest_unsent_age_seconds: f64,
+    /// `Scheduled` events past their visibility moment and not yet published.
+    pub publish_job_due: u64,
+}
+
 /// The publish job's and the relay's queries on the service's database.
 #[derive(Clone)]
 pub struct PropagationRepository {
@@ -157,5 +168,42 @@ impl PropagationRepository {
         }
         txn.commit().await?;
         Ok(run)
+    }
+
+    /// Reads the three propagation health gauges in a single SQL query (ADR-012).
+    pub async fn health_snapshot(
+        &self,
+        visibility_lead_days: u32,
+    ) -> Result<PropagationHealth, AppError> {
+        let lead_days = i32::try_from(visibility_lead_days).unwrap_or(i32::MAX);
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT \
+                     (SELECT COUNT(*) FROM outbox WHERE sent_at IS NULL) AS outbox_unsent, \
+                     (SELECT COALESCE(GREATEST(EXTRACT(EPOCH FROM (now() - MIN(created_at))), 0), 0)::double precision \
+                      FROM outbox WHERE sent_at IS NULL) AS outbox_oldest_unsent_age, \
+                     (SELECT COUNT(*) FROM events \
+                      WHERE status = 'Scheduled' AND published_at IS NULL \
+                        AND sale_starts_at <= now() + make_interval(hours => 24 * $1)) AS publish_job_due",
+                [lead_days.into()],
+            ))
+            .await?
+            .ok_or_else(|| {
+                AppError::InternalServerError(
+                    "propagation health query returned no rows".to_string(),
+                )
+            })?;
+
+        let outbox_unsent: i64 = row.try_get("", "outbox_unsent")?;
+        let outbox_oldest_unsent_age_seconds: f64 = row.try_get("", "outbox_oldest_unsent_age")?;
+        let publish_job_due: i64 = row.try_get("", "publish_job_due")?;
+
+        Ok(PropagationHealth {
+            outbox_unsent: u64::try_from(outbox_unsent.max(0)).unwrap_or(0),
+            outbox_oldest_unsent_age_seconds: outbox_oldest_unsent_age_seconds.max(0.0),
+            publish_job_due: u64::try_from(publish_job_due.max(0)).unwrap_or(0),
+        })
     }
 }

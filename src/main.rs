@@ -4,7 +4,7 @@ use tracing::{error, info, warn};
 use eventManagement_api::{
     AppState, api,
     config::AppConfig,
-    db,
+    db, metrics,
     migration::{Migrator, MigratorTrait},
     repository::{PropagationRepository, SeaOrmEventRepository},
     service::{
@@ -68,21 +68,27 @@ async fn main() {
         search_db: None,
     };
 
+    // Propagation health, process, and build metrics over OTLP/HTTP (ADR-012)
+    let propagation = PropagationRepository::new(state.db.clone());
+    let metrics = metrics::init(
+        &config.metrics_export,
+        &config.retry,
+        propagation.clone(),
+        config.publish_job.visibility_lead_days,
+    );
+
     // Background propagation (C6): the publish job (ADR-003)
     publish_job::spawn(
-        PropagationRepository::new(state.db.clone()),
+        propagation.clone(),
         config.publish_job.clone(),
         config.idempotency.clone(),
+        metrics.publish_handle(),
     );
     // ...and the outbox relay to Kafka (ADR-009). Creating the producer does not
     // contact Kafka; messages wait in the outbox while it is down.
     match KafkaPublisher::new(&config.kafka) {
         Ok(publisher) => {
-            outbox_relay::spawn(
-                PropagationRepository::new(state.db.clone()),
-                Arc::new(publisher),
-                config.outbox.clone(),
-            );
+            outbox_relay::spawn(propagation, Arc::new(publisher), config.outbox.clone());
         }
         Err(err) => error!("Outbox relay not started: {err}"),
     }
@@ -100,9 +106,15 @@ async fn main() {
         .await
         .expect("the HTTP server failed");
 
-    // 7. Send the spans still queued, waiting at most OTEL_EXPORTER_OTLP_TIMEOUT_MS.
-    //    The publish job and the outbox relay stop with the process: each run is
-    //    one transaction, so a cut run rolls back and runs again on the next start.
+    // 7. Flush pending metrics and spans, each waiting at most
+    //    OTEL_EXPORTER_OTLP_TIMEOUT_MS. The publish job and the outbox relay
+    //    stop with the process: each run is one transaction, so a cut run rolls
+    //    back and runs again on the next start.
+    match tokio::task::spawn_blocking(move || metrics.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, "stopped without sending every metric"),
+        Err(err) => warn!(error = %err, "stopped without sending every metric"),
+    }
     match tokio::task::spawn_blocking(move || telemetry.shutdown()).await {
         Ok(Ok(())) => info!("stopped"),
         Ok(Err(err)) => warn!(error = %err, "stopped without sending every span"),
