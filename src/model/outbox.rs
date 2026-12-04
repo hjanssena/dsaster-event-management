@@ -23,6 +23,10 @@ pub struct Model {
     pub created_at: DateTimeUtc,
     /// Null until Kafka confirms delivery.
     pub sent_at: Option<DateTimeUtc>,
+    /// The W3C trace context of the span that wrote the row, as a JSON object of
+    /// headers (`traceparent`, and `tracestate` when present). Null when the row
+    /// was written outside a trace (ADR-012).
+    pub trace_context: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

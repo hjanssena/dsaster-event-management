@@ -13,10 +13,14 @@ use uuid::Uuid;
 
 use eventManagement_api::api;
 use eventManagement_api::config::{AppConfig, HttpConfig};
+use eventManagement_api::model::event;
+use eventManagement_api::repository::PropagationRepository;
+use eventManagement_api::service::publish_job;
 
 use common::auth::{ORGANIZER_ID, TEST_JWT_SECRET, organizer_bearer};
 use common::db::TestDb;
-use common::fixtures::{draft, insert, published};
+use common::fixtures::{days, draft, insert, now, published, scheduled};
+use common::kafka::{publisher, topic, unreachable_publisher};
 use common::logs::{LogCapture, capture, capture_json};
 use common::venue_stub::{Scripted, VenueStub};
 use common::{create_request, json_request, send};
@@ -660,4 +664,118 @@ async fn venue_save_never_logs_the_token() {
     assert!(text.contains("venue call finished"), "{text}");
     assert!(!text.contains(&bare), "token logged:\n{text}");
     assert!(!text.contains("version="), "full URL logged:\n{text}");
+}
+
+// --- Every Kafka send is logged when started and when finished --------------------------
+
+/// A due event named `name`, published by `drain` outside any span.
+async fn published_by_drain(db: &TestDb, name: &str) -> Uuid {
+    let now = now();
+    let id = insert(
+        &db.conn,
+        event::Model {
+            name: name.to_string(),
+            event_starts_at: Some(now + days(29)),
+            sale_starts_at: Some(now + days(9)),
+            sale_ends_at: Some(now + days(28)),
+            ..scheduled(ORGANIZER_ID)
+        },
+    )
+    .await
+    .id;
+    let repo = PropagationRepository::new(db.conn.clone());
+    assert_eq!(publish_job::drain(&repo, 10, 100).await.unwrap(), 1);
+    id
+}
+
+/// The `kafka send` lines with `message` for the row of `version`.
+fn send_lines(logs: &LogCapture, message: &str, version: i64) -> Vec<Value> {
+    logs.with_message(message)
+        .into_iter()
+        .filter(|line| line["version"] == version)
+        .collect()
+}
+
+#[tokio::test]
+async fn kafka_send_is_logged_in_the_edits_trace() {
+    let db = TestDb::new().await;
+    let id = published_by_drain(&db, "Logged show").await;
+    let capture = capture_json("info");
+
+    let edit = json_request(
+        "PATCH",
+        &format!("/api/v1/events/{id}"),
+        Some(&organizer_bearer(ORGANIZER_ID)),
+        None,
+        &json!({"description": "Traced edit"}),
+    );
+    let mut edit = edit;
+    edit.headers_mut()
+        .insert("traceparent", TRACEPARENT.parse().unwrap());
+    let (status, body) = send(&common::app(&db.conn), edit).await;
+    assert_eq!(status, StatusCode::OK);
+    let version = body["version"].as_i64().unwrap();
+    let topic = topic();
+    PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic))
+        .await
+        .unwrap();
+
+    let started = send_lines(&capture.logs, "kafka send started", version);
+    let finished = send_lines(&capture.logs, "kafka send finished", version);
+    assert_eq!(started.len(), 1, "{}", capture.logs.text());
+    assert_eq!(finished.len(), 1);
+    let (started, finished) = (&started[0], &finished[0]);
+    for line in [started, finished] {
+        assert_eq!(line["trace_id"], TRACE_ID);
+        assert_eq!(line["topic"], topic.as_str());
+        assert_eq!(line["key"], id.to_string());
+        assert_eq!(line["type"], "EventUpdated");
+        assert!(line["outbox_id"].is_i64(), "{line}");
+    }
+    assert_eq!(started["level"], "INFO");
+    assert_eq!(started["span_id"], finished["span_id"]);
+    assert_eq!(finished["level"], "INFO");
+    assert_eq!(finished["outcome"], "acked");
+    assert!(finished["partition"].is_i64(), "{finished}");
+    assert!(finished["offset"].is_i64(), "{finished}");
+    assert!(finished["duration_ms"].is_u64(), "{finished}");
+    assert!(finished.get("error").is_none(), "{finished}");
+}
+
+#[tokio::test]
+async fn unreachable_broker_is_logged_at_warn_as_failed() {
+    let db = TestDb::new().await;
+    published_by_drain(&db, "Unsent show").await;
+    let capture = capture_json("info");
+
+    let run = PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &unreachable_publisher(&topic()))
+        .await
+        .unwrap();
+    assert!(run.failed);
+
+    let finished = capture.logs.one("kafka send finished");
+    assert_eq!(finished["level"], "WARN");
+    assert_eq!(finished["outcome"], "failed");
+    assert!(finished["error"].is_string(), "{finished}");
+    assert!(finished.get("offset").is_none(), "{finished}");
+    assert!(finished.get("partition").is_none(), "{finished}");
+}
+
+#[tokio::test]
+async fn kafka_send_never_logs_the_payload() {
+    let db = TestDb::new().await;
+    let marker = format!("Payload marker {}", Uuid::new_v4().simple());
+    published_by_drain(&db, &marker).await;
+
+    let capture = capture_json("trace");
+    PropagationRepository::new(db.conn.clone())
+        .relay_batch(100, &publisher(&topic()))
+        .await
+        .unwrap();
+
+    let text = capture.logs.text();
+    assert!(text.contains("kafka send finished"), "{text}");
+    assert!(!text.contains(&marker), "payload logged:\n{text}");
 }

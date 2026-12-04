@@ -1,11 +1,13 @@
 //! A real Kafka broker for tests (ADR-011): one topic per test, a publisher on it,
 //! and a consumer that reads back what was sent.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rdkafka::ClientConfig;
 use rdkafka::Message;
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::message::Headers;
 use uuid::Uuid;
 
 use eventManagement_api::config::KafkaConfig;
@@ -61,9 +63,28 @@ pub fn unreachable_publisher(topic: &str) -> KafkaPublisher {
     KafkaPublisher::new(&kafka_config(topic, "127.0.0.1:9", Duration::from_secs(1))).unwrap()
 }
 
+/// A message read back from the test topic.
+#[derive(Debug, Clone)]
+pub struct ReadMessage {
+    pub key: String,
+    pub value: serde_json::Value,
+    /// Every header, as text.
+    pub headers: HashMap<String, String>,
+}
+
 /// Reads `count` messages from the start of `topic`, as (key, JSON value), in the
 /// order of the partition. Fails after 15 seconds.
 pub async fn read(topic: &str, count: usize) -> Vec<(String, serde_json::Value)> {
+    read_messages(topic, count)
+        .await
+        .into_iter()
+        .map(|message| (message.key, message.value))
+        .collect()
+}
+
+/// Reads `count` messages from the start of `topic` with their headers, in the
+/// order of the partition. Fails after 15 seconds.
+pub async fn read_messages(topic: &str, count: usize) -> Vec<ReadMessage> {
     let consumer: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", test_brokers())
         .set("group.id", format!("test-{}", Uuid::new_v4().simple()))
@@ -82,9 +103,26 @@ pub async fn read(topic: &str, count: usize) -> Vec<(String, serde_json::Value)>
             .await
             .unwrap_or_else(|_| panic!("read {} of {count} messages from {topic}", messages.len()))
             .expect("reading from the test topic");
-        let key = String::from_utf8(message.key().unwrap_or_default().to_vec()).unwrap();
-        let value = serde_json::from_slice(message.payload().unwrap_or_default()).unwrap();
-        messages.push((key, value));
+        let headers = message
+            .headers()
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|header| {
+                        let value = header.value.unwrap_or_default();
+                        (
+                            header.key.to_string(),
+                            String::from_utf8(value.to_vec()).unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        messages.push(ReadMessage {
+            key: String::from_utf8(message.key().unwrap_or_default().to_vec()).unwrap(),
+            value: serde_json::from_slice(message.payload().unwrap_or_default()).unwrap(),
+            headers,
+        });
     }
     messages
 }

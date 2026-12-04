@@ -16,9 +16,11 @@
 //! slow or missing collector never holds up a request. Every setting is passed
 //! in code from `AppConfig`: the SDK's own `OTEL_*` variables have no effect.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
+use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{TraceContextExt, TracerProvider};
 use opentelemetry_otlp::{Protocol, RetryPolicy, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
@@ -206,6 +208,17 @@ fn tracer(provider: &SdkTracerProvider) -> SdkTracer {
 /// global propagator, so no code depends on process-wide state.
 pub fn propagator() -> TraceContextPropagator {
     TraceContextPropagator::new()
+}
+
+/// The W3C headers of `context`, sorted by name, without the empty `tracestate`
+/// the propagator writes when the trace has none. Empty outside a valid trace.
+pub fn trace_headers(context: &opentelemetry::Context) -> BTreeMap<String, String> {
+    let mut carrier: HashMap<String, String> = HashMap::new();
+    propagator().inject_context(context, &mut carrier);
+    carrier
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect()
 }
 
 /// The subscriber: lines to `make_writer` filtered by `LOG_LEVEL`, and spans
