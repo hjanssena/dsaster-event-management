@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use opentelemetry::propagation::TextMapPropagator;
-use opentelemetry_http::HeaderInjector;
-use reqwest::{StatusCode, header::HeaderMap, header::RETRY_AFTER};
+use reqwest::{
+    StatusCode,
+    header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER},
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tracing::field::Empty;
@@ -198,6 +199,20 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// W3C trace headers of `span` as an HTTP `HeaderMap`, omitting empty `tracestate`.
+fn trace_header_map(span: &Span) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in telemetry::trace_headers(&span.context()) {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
 impl HttpVenueClient {
     /// `timeout` is `VENUE_SERVICE_TIMEOUT_MS`, per attempt (ADR-008).
     pub fn new(base_url: String, timeout: Duration, resilience: Resilience) -> Self {
@@ -226,9 +241,7 @@ impl HttpVenueClient {
                 let span = self.attempt_span(&call, number);
 
                 // The attempt span's context, so Venue Service's span becomes its child.
-                let mut headers = HeaderMap::new();
-                telemetry::propagator()
-                    .inject_context(&span.context(), &mut HeaderInjector(&mut headers));
+                let headers = trace_header_map(&span);
                 let request = self
                     .client
                     .get(call.url)

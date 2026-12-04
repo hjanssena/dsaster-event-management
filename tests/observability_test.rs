@@ -441,6 +441,9 @@ async fn venue_requests_carry_the_trace_id_and_their_own_span_ids() {
 
     let received = stub.received();
     assert_eq!(received.len(), 2, "{received:?}");
+    for request in &received {
+        assert_eq!(request.tracestate, None, "{request:?}");
+    }
     let parents: Vec<_> = received.iter().map(|r| r.trace_parent()).collect();
     for parent in &parents {
         assert_eq!(parent.trace_id, TRACE_ID);
