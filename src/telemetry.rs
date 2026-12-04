@@ -144,11 +144,7 @@ fn tracer_provider(
     let builder = SdkTracerProvider::builder()
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
         .with_span_limits(SpanLimits::default())
-        .with_resource(
-            Resource::builder_empty()
-                .with_service_name(export.service_name.clone())
-                .build(),
-        );
+        .with_resource(resource(&export.service_name));
 
     let Some(endpoint) = &export.endpoint else {
         return (builder.build(), None);
@@ -186,12 +182,20 @@ fn span_processor(
         .build())
 }
 
+/// Resource shared by spans and metrics: only `service.name`, ignoring
+/// `OTEL_RESOURCE_ATTRIBUTES` (ADR-012).
+pub(crate) fn resource(service_name: &str) -> Resource {
+    Resource::builder_empty()
+        .with_service_name(service_name.to_string())
+        .build()
+}
+
 /// Export retries follow ADR-008: `RETRY_MAX_ATTEMPTS` attempts in all, waits
 /// from `RETRY_BASE_DELAY_MS` doubling up to `RETRY_MAX_DELAY_MS`. The exporter
 /// adds jitter instead of drawing the whole wait, so it is capped at the base
 /// delay. The exporter also stops retrying once `OTEL_EXPORTER_OTLP_TIMEOUT_MS`
 /// has passed since the first attempt.
-fn retry_policy(retry: &RetryConfig) -> RetryPolicy {
+pub(crate) fn retry_policy(retry: &RetryConfig) -> RetryPolicy {
     RetryPolicy::default()
         .with_max_retries(retry.max_attempts.saturating_sub(1) as usize)
         .with_initial_delay(retry.base_delay)

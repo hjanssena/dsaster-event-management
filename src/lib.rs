@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod core;
 pub mod db;
+pub mod metrics;
 pub mod migration;
 pub mod model;
 pub mod openapi;
