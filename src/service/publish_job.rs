@@ -10,6 +10,7 @@ use tracing::{Instrument, error, info, info_span};
 
 use crate::config::{IdempotencyConfig, PublishJobConfig};
 use crate::core::error::AppError;
+use crate::metrics::PublishMetrics;
 use crate::repository::PropagationRepository;
 
 /// Publishes due events, one transaction each, until none is due or `batch_size`
@@ -19,11 +20,29 @@ pub async fn drain(
     visibility_lead_days: u32,
     batch_size: u32,
 ) -> Result<u32, AppError> {
+    drain_with_metrics(
+        repo,
+        visibility_lead_days,
+        batch_size,
+        &PublishMetrics::noop(),
+    )
+    .await
+}
+
+/// Like [`drain`], also incrementing `publish_job.events.published` for each
+/// published event (ADR-012).
+pub async fn drain_with_metrics(
+    repo: &PropagationRepository,
+    visibility_lead_days: u32,
+    batch_size: u32,
+    metrics: &PublishMetrics,
+) -> Result<u32, AppError> {
     let mut published = 0;
     while published < batch_size {
         match repo.publish_next_due(visibility_lead_days).await? {
             Some(id) => {
                 info!("Published event {id} at its visibility moment");
+                metrics.record_published(1);
                 published += 1;
             }
             None => break,
@@ -43,10 +62,11 @@ pub fn spawn(
     repo: PropagationRepository,
     job: PublishJobConfig,
     idempotency: IdempotencyConfig,
+    metrics: PublishMetrics,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let wait = match run_once(&repo, &job, &idempotency).await {
+            let wait = match run_once_with_metrics(&repo, &job, &idempotency, &metrics).await {
                 Ok(published) if published >= job.batch_size => Duration::ZERO,
                 Ok(_) => job.interval,
                 Err(err) => {
@@ -68,6 +88,17 @@ pub async fn run_once(
     job: &PublishJobConfig,
     idempotency: &IdempotencyConfig,
 ) -> Result<u32, AppError> {
+    run_once_with_metrics(repo, job, idempotency, &PublishMetrics::noop()).await
+}
+
+/// Like [`run_once`], also incrementing `publish_job.events.published` for each
+/// published event (ADR-012).
+pub async fn run_once_with_metrics(
+    repo: &PropagationRepository,
+    job: &PublishJobConfig,
+    idempotency: &IdempotencyConfig,
+    metrics: &PublishMetrics,
+) -> Result<u32, AppError> {
     let span = info_span!(
         parent: None,
         "publish job",
@@ -83,7 +114,8 @@ pub async fn run_once(
         if purged > 0 {
             info!("Purged {purged} expired Idempotency-Key records");
         }
-        let published = drain(repo, job.visibility_lead_days, job.batch_size).await?;
+        let published =
+            drain_with_metrics(repo, job.visibility_lead_days, job.batch_size, metrics).await?;
         span.record("published", i64::from(published));
         Ok(published)
     };
