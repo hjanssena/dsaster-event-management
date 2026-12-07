@@ -53,6 +53,12 @@ impl PropagationRepository {
         Self { db }
     }
 
+    /// The underlying database connection pool, used by metrics to read
+    /// `sqlx::PgPool` connection counts without running a SQL query (ADR-012).
+    pub fn connection(&self) -> &DatabaseConnection {
+        &self.db
+    }
+
     /// Publishes one `Scheduled` event whose visibility moment has passed, in its
     /// own transaction with its `EventPublished` outbox row, and returns its id.
     /// `None` when no event is due. Concurrent callers skip each other's rows.
