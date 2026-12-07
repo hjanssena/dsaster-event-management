@@ -3,17 +3,46 @@
 
 use async_trait::async_trait;
 use rdkafka::ClientConfig;
+use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::util::Timeout;
 
 use crate::config::KafkaConfig;
 
+/// One message to send.
+#[derive(Debug, Clone)]
+pub struct OutgoingMessage<'a> {
+    /// The event id.
+    pub key: &'a str,
+    /// The message envelope as JSON.
+    pub payload: &'a [u8],
+    /// Kafka headers: the trace context (`traceparent`, `tracestate`), or none.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Where the broker stored an acknowledged message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    pub partition: i32,
+    pub offset: i64,
+}
+
+/// A message the broker did not acknowledge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishError {
+    /// The Kafka error code, such as `MessageTimedOut`: the span's `error.type`.
+    pub code: String,
+    pub message: String,
+}
+
 /// Sends one message and waits for the broker to acknowledge it.
 #[async_trait]
 pub trait EventPublisher: Send + Sync {
-    /// `key` is the event id; `payload` is the message envelope as JSON. An error
-    /// means the message was not acknowledged within the message timeout.
-    async fn publish(&self, key: &str, payload: &[u8]) -> Result<(), String>;
+    /// The topic every message goes to.
+    fn topic(&self) -> &str;
+
+    /// An error means the message was not acknowledged within the message timeout.
+    async fn publish(&self, message: OutgoingMessage<'_>) -> Result<Delivery, PublishError>;
 }
 
 /// An idempotent Kafka producer for `KAFKA_EVENTS_TOPIC`.
@@ -53,14 +82,41 @@ impl KafkaPublisher {
 
 #[async_trait]
 impl EventPublisher for KafkaPublisher {
-    async fn publish(&self, key: &str, payload: &[u8]) -> Result<(), String> {
-        let record = FutureRecord::to(&self.topic).key(key).payload(payload);
+    fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    async fn publish(&self, message: OutgoingMessage<'_>) -> Result<Delivery, PublishError> {
+        let mut record = FutureRecord::to(&self.topic)
+            .key(message.key)
+            .payload(message.payload);
+        if !message.headers.is_empty() {
+            let headers =
+                message
+                    .headers
+                    .iter()
+                    .fold(OwnedHeaders::new(), |headers, (key, value)| {
+                        headers.insert(Header {
+                            key,
+                            value: Some(value.as_str()),
+                        })
+                    });
+            record = record.headers(headers);
+        }
         // librdkafka retries until message.timeout.ms and then reports failure.
         self.producer
             .send(record, Timeout::Never)
             .await
-            .map(|_| ())
-            .map_err(|(err, _)| format!("Kafka did not acknowledge the message: {err}"))
+            .map(|delivery| Delivery {
+                partition: delivery.partition,
+                offset: delivery.offset,
+            })
+            .map_err(|(err, _)| PublishError {
+                code: err
+                    .rdkafka_error_code()
+                    .map_or_else(|| "KafkaError".to_string(), |code| format!("{code:?}")),
+                message: format!("Kafka did not acknowledge the message: {err}"),
+            })
     }
 }
 

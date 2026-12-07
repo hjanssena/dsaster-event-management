@@ -18,6 +18,8 @@ use eventManagement_api::service::publish_job::{drain, run_once};
 use common::auth::ORGANIZER_ID;
 use common::db::TestDb;
 use common::fixtures::{days, draft, insert, now, published, scheduled, zone};
+use common::logs::capture_json;
+use common::trace::stored_parent;
 use common::{json_request, send};
 
 const LEAD_DAYS: u32 = 10;
@@ -145,7 +147,12 @@ async fn a_run_publishes_at_most_one_batch_and_a_backlog_drains_without_waiting(
 
     // The spawned job starts the next run at once after a full batch: with an hour
     // between runs, the remaining 3 are only published that way.
-    let handle = eventManagement_api::service::publish_job::spawn(repo, job, idempotency);
+    let handle = eventManagement_api::service::publish_job::spawn(
+        repo,
+        job,
+        idempotency,
+        eventManagement_api::metrics::PublishMetrics::noop(),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let count = outbox::Entity::find().all(&db.conn).await.unwrap().len();
@@ -223,4 +230,35 @@ async fn expired_idempotency_keys_are_purged() {
         .map(|row| row.try_get::<String>("", "key").unwrap())
         .collect();
     assert_eq!(remaining, vec![fresh.to_string()]);
+}
+
+// --- Outbox rows keep the trace context of their writer (observability-traces) ----
+
+#[tokio::test]
+async fn row_published_by_the_job_carries_the_job_runs_trace() {
+    let db = TestDb::new().await;
+    let event = insert(&db.conn, scheduled_in(9)).await;
+    let repo = PropagationRepository::new(db.conn.clone());
+    let job = PublishJobConfig {
+        visibility_lead_days: LEAD_DAYS,
+        interval: Duration::from_secs(60),
+        batch_size: 100,
+    };
+    let idempotency = IdempotencyConfig {
+        key_ttl: Duration::from_secs(24 * 3600),
+    };
+
+    let capture = capture_json("info");
+    assert_eq!(run_once(&repo, &job, &idempotency).await.unwrap(), 1);
+
+    let line = capture.logs.one(&format!(
+        "Published event {} at its visibility moment",
+        event.id
+    ));
+    let rows = rows(&db.conn, event.id).await;
+    assert_eq!(rows.len(), 1);
+    let parent = stored_parent(&rows[0]);
+    assert_eq!(line["trace_id"], parent.trace_id.as_str());
+    assert_eq!(line["span_id"], parent.span_id.as_str());
+    assert_eq!(parent.flags, "01");
 }

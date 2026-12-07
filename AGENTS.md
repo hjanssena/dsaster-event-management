@@ -20,15 +20,18 @@ Strict layered architecture. Each layer only calls the one below it.
 
 ```text
 src/
-├── main.rs        # Wiring: config, DB, migrations, token verifier, api::build_router
+├── main.rs        # Wiring: config, DB, migrations, token verifier, api::build_router, api::serve until SIGTERM, span flush
 ├── lib.rs         # AppState and module exports
 ├── config.rs      # AppConfig::from_env(), the only place that reads env vars
 ├── db.rs          # db::connect: pool acquire timeout, UTC sessions, statement_timeout
+├── metrics.rs     # OTLP metric export: propagation health, breaker/pool/rejection metrics, /proc/self, service.info (ADR-012)
+├── telemetry.rs   # Subscriber: JSON or text lines on stdout, LOG_LEVEL filter, trace ids, OTLP span export (ADR-012)
 ├── openapi.rs     # ApiDoc: utoipa paths, schemas, Swagger UI
 ├── api/           # Axum handlers + utoipa::path annotations. No business logic.
-│   ├── mod.rs     # build_router: routes + request guard + tracing + CORS (used by main.rs and tests)
+│   ├── mod.rs     # build_router: routes + layers() (request guard, request logs, CORS); serve() with graceful shutdown; used by main.rs and tests
 │   ├── extract.rs # ApiJson/ApiPath/ApiQuery: every rejection is a JSON 400 (ADR-010)
-│   └── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
+│   ├── middleware.rs # Request timeout (503), default Retry-After, request_deadline() (ADR-008)
+│   └── request_trace.rs # Server span from traceparent, request received/completed logs (ADR-012)
 ├── service/       # Business rules and validation (event_rules.rs: field limits, C3/C4 checks). No HTTP types.
 │                  # Background work: publish_job.rs (ADR-003), outbox_relay.rs + event_publisher.rs (Kafka, ADR-009)
 ├── repository/    # Data access: EventRepository (SeaORM only, ADR-011), PropagationRepository (job, relay, key purge)
@@ -46,7 +49,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 | Task | Command |
 |---|---|
 | Start the database and Kafka | `docker compose up -d event-db kafka` |
-| Run the service | `cargo run` (needs `.env`, copy from `.env.example`) |
+| Run the service | `cargo run` (needs `.env`, copy from `.env.example`; `LOG_FORMAT=text` for readable logs) |
 | Format | `cargo fmt --all` |
 | Lint (CI) | `cargo fmt --all -- --check && cargo lint` (or `npm run lint`) |
 | Test (CI) | `cargo test` (needs `event-db` running; see ADR-011) |
@@ -57,7 +60,7 @@ openspec/          # Specs and change proposals (see Spec-driven workflow)
 
 A task is done only when the format check, `cargo lint` and `cargo test` all pass. CI (`.github/workflows/validation.yml`) runs the same commands on every PR to `main` and `testing`.
 
-Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
+Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-008, ADR-012). Every duration, size and limit must be a positive integer; Event Service refuses to start otherwise, naming every invalid variable.:
 
 | Variable | Default | Status | Purpose |
 |---|---|---|---|
@@ -90,6 +93,15 @@ Environment variables (read only in `src/config.rs`; see ADR-006, ADR-007, ADR-0
 | `DB_POOL_ACQUIRE_TIMEOUT_MS` | `3000` | Implemented | Wait for a pooled database connection |
 | `DB_STATEMENT_TIMEOUT_MS` | `5000` | Implemented | Longest single SQL statement |
 | `IDEMPOTENCY_KEY_TTL_HOURS` | `24` | Implemented (ADR-008) | Retention time for `Idempotency-Key` records |
+| `LOG_FORMAT` | `json` | Implemented (ADR-012) | `json` (one object per line, for Loki) or `text` (readable lines for local runs) |
+| `LOG_LEVEL` | `info` | Implemented (ADR-012) | `tracing` filter directive in the `RUST_LOG` syntax (`info`, `warn,eventManagement_api=debug`). `RUST_LOG` is not read |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | not set | Implemented (ADR-012) | OpenTelemetry collector for spans (`<endpoint>/v1/traces`) and metrics (`<endpoint>/v1/metrics`), OTLP/HTTP protobuf. `http://` only. Not set: no export and no metric reader. In Shrine: `http://observability.alloy:4318` |
+| `OTEL_SERVICE_NAME` | `event-management` | Implemented (ADR-012) | `service.name` of exported spans and metrics |
+| `OTEL_EXPORTER_OTLP_TIMEOUT_MS` | `10000` | Implemented (ADR-012) | One span or metric export attempt, and the longest wait for each final flush at shutdown |
+| `OTEL_TRACES_EXPORT_INTERVAL_MS` | `5000` | Implemented (ADR-012) | Longest wait between two span exports |
+| `OTEL_TRACES_EXPORT_MAX_QUEUE_SIZE` | `2048` | Implemented (ADR-012) | Spans waiting for export; new ones are dropped while it is full |
+| `OTEL_TRACES_EXPORT_BATCH_SIZE` | `512` | Implemented (ADR-012) | Most spans per export, at most the queue size |
+| `OTEL_METRICS_EXPORT_INTERVAL_MS` | `60000` | Implemented (ADR-012) | Wait between two metric exports over OTLP/HTTP |
 
 ## Code conventions
 
@@ -124,8 +136,11 @@ Swagger UI is served at `/swagger-ui` and the JSON at `/api-docs/openapi.json`.
 - Time comes from real clocks: set times relative to now, and write a past `sale_starts_at` straight into the database to test a locked event.
 - API tests go in `tests/event_api_test.rs`. Build the real router on the test database with `common::app(&db.conn)` (or `common::app_with` for other page sizes), then send requests with `tower::ServiceExt::oneshot`.
 - Store test data with `tests/common/fixtures.rs`: `draft`, `scheduled`, `published(organizer, days_ahead)` and `started` build valid events, `insert` writes one, and `zone` writes a zone price (optionally soft-deleted). Change fields on the returned model for other states.
-- Kafka is real: start it with `docker compose up -d kafka` and set `TEST_KAFKA_BROKERS=localhost:9092`. `tests/common/kafka.rs` gives each test its own topic (`topic()`), a publisher on it (`publisher`, or `unreachable_publisher` for an outage), and reads back what was sent (`read`, `read_extra`). Relay tests go in `tests/outbox_relay_test.rs`; publish job and key purge tests in `tests/publish_job_test.rs`.
-- Venue Service is a stub HTTP server: `common::venue_stub::VenueStub::start()` serves the recorded responses in `tests/fixtures/venue/` (`add_fixture_venue`, `add_venue`, `add_map`), answers scripted failures (`script`), and logs requests (`received`). Build the router with `common::app_with_venue(&db.conn, &stub.url)`. Client and resilience tests go in `tests/venue_client_test.rs`; venue saves in `tests/venue_pricing_test.rs`.
+- Kafka is real: start it with `docker compose up -d kafka` and set `TEST_KAFKA_BROKERS=localhost:9092`. `tests/common/kafka.rs` gives each test its own topic (`topic()`), a publisher on it (`publisher`, or `unreachable_publisher` for an outage), and reads back what was sent (`read`, `read_extra`). Relay tests go in `tests/outbox_relay_test.rs`; publish job and key purge tests in `tests/publish_job_test.rs`. `read_messages` also returns each message's headers. Tests of the outbox row's trace context and the Kafka trace headers go in `tests/outbox_relay_test.rs`; the publish job and relay run spans and the producer spans in `tests/trace_export_test.rs`; the `kafka send` lines in `tests/observability_test.rs`. `tests/common/trace.rs` has the `traceparent` constants and parser, `stored`/`stored_parent` for an outbox row's context, and `with_trace` to add trace headers to a request.
+- Venue Service is a stub HTTP server: `common::venue_stub::VenueStub::start()` serves the recorded responses in `tests/fixtures/venue/` (`add_fixture_venue`, `add_venue`, `add_map`), answers scripted failures (`script`), and logs requests (`received`). Each `Received` keeps the `traceparent` and `tracestate` the client sent (`trace_parent()` parses it). Tests of the Venue call trace headers and `venue call` lines go in `tests/observability_test.rs`; tests of the exported client spans in `tests/trace_export_test.rs`. Build the router with `common::app_with_venue(&db.conn, &stub.url)`. Client and resilience tests go in `tests/venue_client_test.rs`; venue saves in `tests/venue_pricing_test.rs`.
+- Spans and metrics are exported to a stub collector, not mocked: `common::otlp_stub::OtlpStub::start()` runs a real OTLP/HTTP receiver on its own thread, decodes each `POST /v1/traces` (`spans()`, `span_of_trace`, `wait_for`) and `POST /v1/metrics` (`metrics()`, `wait_for_metrics`), records every request (`requests()`), and answers scripted failures and delays (`script`). Build the subscriber and exporter with `telemetry::build(&log, &export_to(&stub.url), &fast_retry(), writer)` and install it with `set_default`; build the metric exporter with `metrics::build(&metrics_export_to(&stub.url), &fast_retry(), repo, lead_days, Handle::current())`. Span export tests and the span flush at shutdown go in `tests/trace_export_test.rs`; metric export tests go in `tests/metrics_export_test.rs`; tests that set real `OTEL_*` process variables go in `tests/trace_export_env_test.rs`, which holds a single test.
+- Graceful shutdown tests go in `tests/shutdown_test.rs`: they run `api::serve` on a real `127.0.0.1:0` listener and stop it through its shutdown future, as SIGTERM does in `main.rs`.
+- Logs are captured, not mocked: `common::logs::capture_json("info")` (or `capture(&LogConfig)`) installs the production subscriber for the test's thread and keeps what it writes; read it with `logs.lines()`, `logs.one(message)` or `logs.with_message(message)`. Keep the returned `Capture` alive while the code under test runs. Log and trace tests go in `tests/observability_test.rs`; wrap a test-only route with `api::layers(router, &http)` to get the production middleware. The test databases turn sqlx statement logging off. A capture keeps a second, no-op dispatcher registered for the process (`keep_interest_shared`): with a single dispatcher, tracing-core caches each callsite's interest from the first thread that reaches it, so a parallel test without a capture would disable that callsite for the tests that capture. Call it too before installing any other thread-local subscriber in a test.
 - Authoring tests go in `tests/authoring_test.rs` (create, edit, sales window, scheduling, the lock), `tests/idempotency_test.rs` (`Idempotency-Key`) and `tests/publication_test.rs` (publication and outbox rows, read with SeaORM). Build requests with `common::json_request`/`common::create_request` and send them with `common::send`. To set up an event with a venue and zones directly, use `fixtures::insert` and `fixtures::zone`.
 - Service tests go in `tests/event_service_test.rs` and call `EventService` against the test database. Schema guarantees (checks, unique indexes, the migration round trip) go in `tests/storage_test.rs`.
 - There is no in-memory repository: every event test runs on PostgreSQL.

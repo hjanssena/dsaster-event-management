@@ -316,6 +316,7 @@ Example `PUT /api/v1/events/{id}/venue` body:
 | Consumer groups | `booking-service`, `search-service` |
 | Broker | The shared platform broker of the `infra` team on Shrine (single node). `events.lifecycle` is created on first use with the broker defaults: 3 partitions, one replica. |
 | Retention | Kafka's default: messages are deleted after 7 days. The topic is **not** compacted, so it does not hold the current state of every event (decided 2026-11-29). |
+| Headers | Optional W3C trace context, see [Headers](#headers). |
 
 ### Message
 
@@ -346,6 +347,15 @@ No messages are sent for drafts or for scheduled events before their visibility 
 
 The one message that can arrive after sales open is a late `EventPublished`. If the publish job was not running when an event's visibility moment and `sales_window.starts_at` both passed, it publishes the event when it runs again, because Booking Service needs the event to sell tickets. Consumers must accept an `EventPublished` whose sales window has already opened.
 
+### Headers
+
+A message may carry the trace context of the request, or publish job run, that made the change ([ADR-012](adrs-event-propagation.md#adr-012---logs-on-stdout-as-json-with-the-trace-context-traefik-starts)). Both headers are optional, and neither changes the key or the value.
+
+| Header | Value |
+|---|---|
+| `traceparent` | [W3C Trace Context](https://www.w3.org/TR/trace-context/), for example `00-4bf92f3577b34da6a3ce929d0e0e4736-a3ce929d0e0e4736-01`. Its span id is Event Service's producer span for this message. Missing for messages written outside a trace, such as those written before trace propagation was added. |
+| `tracestate` | W3C `tracestate`, only when the trace has one. |
+
 ### Consumer rules
 
 1. Store the last `version` applied for each `event_id`.
@@ -353,6 +363,7 @@ The one message that can arrive after sales open is a late `EventPublished`. If 
 3. Otherwise replace your whole copy of the event with `event`. Treat both types as an upsert: every message holds the complete state, so a consumer that missed earlier messages is still correct after the next one.
 4. Do not rely on `type` for state. Use it only for side effects that should happen once, such as notifying fans that an event was announced.
 5. When a consumer starts for the first time, or was stopped for longer than the retention, it loads the current state from the [public endpoints](#public-endpoints) first, then applies messages by rule 2. The topic alone cannot rebuild state.
+6. Continue the trace. Extract `traceparent` and `tracestate` from the [headers](#headers) with a W3C propagator, and process the message in a span of kind consumer whose parent is that context. Inside it, log `kafka message received` and then `kafka message processed` with `outcome` and `duration_ms`. A message without the headers is processed in a new trace. Headers never affect state: rules 1 to 5 decide what is stored.
 
 ### Timing
 

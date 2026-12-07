@@ -19,6 +19,16 @@ serde_json = "1.0"
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Trace context for logs and spans (ADR-012): the API, the SDK that makes trace
+# and span ids, the bridge from tracing spans, and W3C headers on http::HeaderMap
+# internal-logs: the SDK reports failed span exports as tracing events (ADR-012)
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "internal-logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "internal-logs"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+opentelemetry-http = { version = "0.33", default-features = false }
+# Span and metric export over OTLP/HTTP protobuf (ADR-012). The blocking client runs
+# on the processor/reader's own thread; no TLS, so endpoints are http:// only
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "internal-logs"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 thiserror = "1.0"
@@ -36,3 +46,8 @@ sha2 = "0.10"
 rand = "0.8"
 # Idempotent Kafka producer for the outbox relay (ADR-008); vendored librdkafka, needs cmake and a C++ compiler
 rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "libz", "tokio"] }
+
+[dev-dependencies]
+# The stub OTLP collector decodes the protobuf requests the exporter sends (ADR-012)
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+prost = "0.14"

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::config::PaginationConfig;
 use crate::core::error::AppError;
+use crate::metrics::{DbMetrics, EditRejectionReason, EventMetrics};
 use crate::model::dtos::{
     CreateEventRequest, EventDto, EventSummaryDto, MyEventSummaryDto, MyEventsQuery,
     PaginatedEventSummaryResponse, PaginatedMyEventSummaryResponse, PatchEventRequest,
@@ -66,6 +67,10 @@ pub struct EventService {
     idempotency_ttl_hours: i32,
     /// Reads venues and their seat maps (C2).
     venue_client: Arc<dyn VenueClient>,
+    /// Counts rejected authoring/edit operations by reason (ADR-012).
+    event_metrics: EventMetrics,
+    /// Counts PostgreSQL connection pool acquire timeouts (ADR-012).
+    db_metrics: DbMetrics,
 }
 
 impl EventService {
@@ -76,6 +81,28 @@ impl EventService {
         idempotency_key_ttl: Duration,
         venue_client: Arc<dyn VenueClient>,
     ) -> Self {
+        Self::with_metrics(
+            repo,
+            pagination,
+            visibility_lead_days,
+            idempotency_key_ttl,
+            venue_client,
+            EventMetrics::noop(),
+            DbMetrics::noop(),
+        )
+    }
+
+    /// Like [`EventService::new`], wiring edit rejection and database pool
+    /// acquire timeout counters (ADR-012).
+    pub fn with_metrics(
+        repo: Arc<dyn EventRepository>,
+        pagination: PaginationConfig,
+        visibility_lead_days: u32,
+        idempotency_key_ttl: Duration,
+        venue_client: Arc<dyn VenueClient>,
+        event_metrics: EventMetrics,
+        db_metrics: DbMetrics,
+    ) -> Self {
         let hours = idempotency_key_ttl.as_secs() / 3600;
         Self {
             repo,
@@ -83,7 +110,46 @@ impl EventService {
             visibility_lead_days,
             idempotency_ttl_hours: i32::try_from(hours).unwrap_or(i32::MAX),
             venue_client,
+            event_metrics,
+            db_metrics,
         }
+    }
+
+    fn observe_db<T>(&self, result: Result<T, AppError>) -> Result<T, AppError> {
+        if let Err(err) = &result
+            && err.is_pool_acquire_timeout()
+        {
+            self.db_metrics.record_acquire_timeout();
+        }
+        result
+    }
+
+    fn observe_edit<T>(&self, result: Result<T, AppError>) -> Result<T, AppError> {
+        if let Err(err) = &result {
+            match err {
+                AppError::Conflict(_) => {
+                    self.event_metrics
+                        .record_edit_rejected(EditRejectionReason::Locked);
+                }
+                AppError::UnprocessableEntity(_) | AppError::BadRequest(_) => {
+                    self.event_metrics
+                        .record_edit_rejected(EditRejectionReason::Validation);
+                }
+                AppError::NotFound(_) => {
+                    self.event_metrics
+                        .record_edit_rejected(EditRejectionReason::NotFound);
+                }
+                AppError::Forbidden(_) => {
+                    self.event_metrics
+                        .record_edit_rejected(EditRejectionReason::Forbidden);
+                }
+                _ if err.is_pool_acquire_timeout() => {
+                    self.db_metrics.record_acquire_timeout();
+                }
+                _ => {}
+            }
+        }
+        result
     }
 
     fn require_organizer(caller: &Identity) -> Result<(), AppError> {
@@ -99,6 +165,15 @@ impl EventService {
     /// Creates a draft for the caller (C1). A repeat with the same
     /// `Idempotency-Key` and request returns the first response (ADR-008).
     pub async fn create_event(
+        &self,
+        caller: &Identity,
+        key: Uuid,
+        request: CreateEventRequest,
+    ) -> Result<CreateResponse, AppError> {
+        self.observe_edit(self.create_event_inner(caller, key, request).await)
+    }
+
+    async fn create_event_inner(
         &self,
         caller: &Identity,
         key: Uuid,
@@ -150,6 +225,14 @@ impl EventService {
         id: Uuid,
         caller: Option<&Identity>,
     ) -> Result<EventDto, AppError> {
+        self.observe_db(self.get_event_inner(id, caller).await)
+    }
+
+    async fn get_event_inner(
+        &self,
+        id: Uuid,
+        caller: Option<&Identity>,
+    ) -> Result<EventDto, AppError> {
         let (event, zones) = self
             .repo
             .find_by_id(id)
@@ -195,7 +278,7 @@ impl EventService {
             let change = event_rules::validate_patch(&request, current)?;
             Ok(Decision::Apply(Box::new(change.into())))
         });
-        self.edit(caller, id, decide).await
+        self.observe_edit(self.edit(caller, id, decide).await)
     }
 
     /// Sets the sales window (C3), checked against the server clock.
@@ -214,12 +297,21 @@ impl EventService {
                 ..EventUpdate::default()
             })))
         });
-        self.edit(caller, id, decide).await
+        self.observe_edit(self.edit(caller, id, decide).await)
     }
 
     /// Saves the venue and its zone prices from the venue's latest seat map (C2,
     /// ADR-001). Venue Service is read before the event is locked for the edit.
     pub async fn set_venue(
+        &self,
+        caller: &Identity,
+        id: Uuid,
+        request: SetVenueRequest,
+    ) -> Result<EventDto, AppError> {
+        self.observe_edit(self.set_venue_inner(caller, id, request).await)
+    }
+
+    async fn set_venue_inner(
         &self,
         caller: &Identity,
         id: Uuid,
@@ -270,7 +362,7 @@ impl EventService {
                 ..EventUpdate::default()
             })))
         });
-        self.edit(caller, id, decide).await
+        self.observe_edit(self.edit(caller, id, decide).await)
     }
 
     /// The public list: published events whose show has not started, soonest first.
@@ -283,7 +375,7 @@ impl EventService {
             venue_id: query.venue_id,
             organizer_id: query.organizer_id,
         };
-        let found = self.repo.list_published(filter, page, per_page).await?;
+        let found = self.observe_db(self.repo.list_published(filter, page, per_page).await)?;
         let items = found
             .items
             .into_iter()
@@ -305,10 +397,11 @@ impl EventService {
     ) -> Result<PaginatedMyEventSummaryResponse, AppError> {
         Self::require_organizer(caller)?;
         let (page, per_page) = self.page_and_size(query.page, query.per_page);
-        let found = self
-            .repo
-            .list_by_organizer(caller.id, query.status, page, per_page)
-            .await?;
+        let found = self.observe_db(
+            self.repo
+                .list_by_organizer(caller.id, query.status, page, per_page)
+                .await,
+        )?;
         let items = found
             .items
             .into_iter()
