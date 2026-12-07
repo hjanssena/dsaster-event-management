@@ -147,7 +147,12 @@ async fn a_run_publishes_at_most_one_batch_and_a_backlog_drains_without_waiting(
 
     // The spawned job starts the next run at once after a full batch: with an hour
     // between runs, the remaining 3 are only published that way.
-    let handle = eventManagement_api::service::publish_job::spawn(repo, job, idempotency);
+    let handle = eventManagement_api::service::publish_job::spawn(
+        repo,
+        job,
+        idempotency,
+        eventManagement_api::metrics::PublishMetrics::noop(),
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let count = outbox::Entity::find().all(&db.conn).await.unwrap().len();

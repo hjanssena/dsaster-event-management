@@ -5,7 +5,7 @@
 //! It runs on its own thread and Tokio runtime, so the exporter's thread and a
 //! blocking `Telemetry::shutdown` never wait on the test's runtime.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,15 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::metrics::v1::{NumberDataPoint, metric, number_data_point};
 use opentelemetry_proto::tonic::trace::v1::Span;
 use prost::Message;
 use tokio::sync::oneshot;
 
-use eventManagement_api::config::{RetryConfig, TraceExportConfig};
+use eventManagement_api::config::{MetricsExportConfig, RetryConfig, TraceExportConfig};
 
 pub use super::venue_stub::Scripted;
 
@@ -122,11 +124,49 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Kind of OTLP metric accepted by the stub collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Gauge,
+    Sum,
+    Histogram,
+    Other,
+}
+
+/// One numeric data point decoded from an OTLP metric.
+#[derive(Debug, Clone)]
+pub struct ReceivedDataPoint {
+    pub attributes: HashMap<String, String>,
+    pub int_value: Option<i64>,
+    pub double_value: Option<f64>,
+}
+
+impl ReceivedDataPoint {
+    pub fn as_u64(&self) -> Option<u64> {
+        self.int_value.and_then(|v| u64::try_from(v).ok())
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        self.double_value
+            .or_else(|| self.int_value.map(|v| v as f64))
+    }
+}
+
+/// A metric the stub accepted on `POST /v1/metrics`, with its resource's `service.name`.
+#[derive(Debug, Clone)]
+pub struct ReceivedMetric {
+    pub service_name: Option<String>,
+    pub name: String,
+    pub kind: MetricKind,
+    pub points: Vec<ReceivedDataPoint>,
+}
+
 #[derive(Default)]
 struct StubState {
     scripted: Mutex<VecDeque<Scripted>>,
     requests: Mutex<Vec<ReceivedRequest>>,
     spans: Mutex<Vec<ReceivedSpan>>,
+    metrics: Mutex<Vec<ReceivedMetric>>,
 }
 
 /// A running stub collector. It stops when dropped.
@@ -183,6 +223,35 @@ impl OtlpStub {
         self.state.spans.lock().unwrap().clone()
     }
 
+    /// Every metric accepted so far (answered with `200`).
+    pub fn metrics(&self) -> Vec<ReceivedMetric> {
+        self.state.metrics.lock().unwrap().clone()
+    }
+
+    /// Polls until `done` holds for the accepted metrics, and returns them.
+    /// Panics after `timeout`, showing what was received.
+    pub async fn wait_for_metrics(
+        &self,
+        timeout: Duration,
+        done: impl Fn(&[ReceivedMetric]) -> bool,
+    ) -> Vec<ReceivedMetric> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let metrics = self.metrics();
+            if done(&metrics) {
+                return metrics;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "the collector did not get the expected metrics within {timeout:?}; metrics: {:?}; requests: {:?}",
+                    metrics.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+                    self.requests()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Polls until `done` holds for the accepted spans, and returns them.
     /// Panics after `timeout`, showing what was received.
     pub async fn wait_for(
@@ -230,14 +299,16 @@ async fn receive(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let traces = method == Method::POST && uri.path() == "/v1/traces";
+    let is_traces = method == Method::POST && uri.path() == "/v1/traces";
+    let is_metrics = method == Method::POST && uri.path() == "/v1/metrics";
+    let known = is_traces || is_metrics;
 
-    let scripted = if traces {
+    let scripted = if known {
         state.scripted.lock().unwrap().pop_front()
     } else {
         None
     };
-    let (status, delay) = match (traces, scripted) {
+    let (status, delay) = match (known, scripted) {
         (false, _) => (StatusCode::NOT_FOUND, Duration::ZERO),
         (true, Some(answer)) => (StatusCode::from_u16(answer.status).unwrap(), answer.delay),
         (true, None) => (StatusCode::OK, Duration::ZERO),
@@ -256,28 +327,46 @@ async fn receive(
         return status.into_response();
     }
 
-    let request = match ExportTraceServiceRequest::decode(body) {
-        Ok(request) => request,
-        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-    };
-    let mut spans = state.spans.lock().unwrap();
-    for resource_spans in request.resource_spans {
-        let service_name = resource_spans.resource.as_ref().and_then(|resource| {
-            resource
-                .attributes
-                .iter()
-                .find(|kv| kv.key == "service.name")
-                .and_then(|kv| kv.value.as_ref())
-                .and_then(|value| match value.value.as_ref()? {
-                    any_value::Value::StringValue(name) => Some(name.clone()),
-                    _ => None,
-                })
-        });
-        for scope_spans in resource_spans.scope_spans {
-            spans.extend(scope_spans.spans.into_iter().map(|span| ReceivedSpan {
-                service_name: service_name.clone(),
-                span,
-            }));
+    if is_traces {
+        let request = match ExportTraceServiceRequest::decode(body) {
+            Ok(request) => request,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+        let mut spans = state.spans.lock().unwrap();
+        for resource_spans in request.resource_spans {
+            let service_name = resource_spans
+                .resource
+                .as_ref()
+                .and_then(|r| extract_service_name(&r.attributes));
+            for scope_spans in resource_spans.scope_spans {
+                spans.extend(scope_spans.spans.into_iter().map(|span| ReceivedSpan {
+                    service_name: service_name.clone(),
+                    span,
+                }));
+            }
+        }
+    } else if is_metrics {
+        let request = match ExportMetricsServiceRequest::decode(body) {
+            Ok(request) => request,
+            Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+        let mut metrics = state.metrics.lock().unwrap();
+        for resource_metrics in request.resource_metrics {
+            let service_name = resource_metrics
+                .resource
+                .as_ref()
+                .and_then(|r| extract_service_name(&r.attributes));
+            for scope_metrics in resource_metrics.scope_metrics {
+                for metric in scope_metrics.metrics {
+                    let (kind, points) = decode_metric_data(metric.data);
+                    metrics.push(ReceivedMetric {
+                        service_name: service_name.clone(),
+                        name: metric.name,
+                        kind,
+                        points,
+                    });
+                }
+            }
         }
     }
     (
@@ -285,6 +374,79 @@ async fn receive(
         Vec::<u8>::new(),
     )
         .into_response()
+}
+
+fn extract_service_name(attributes: &[KeyValue]) -> Option<String> {
+    attributes
+        .iter()
+        .find(|kv| kv.key == "service.name")
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|value| match value.value.as_ref()? {
+            any_value::Value::StringValue(name) => Some(name.clone()),
+            _ => None,
+        })
+}
+
+fn decode_metric_data(data: Option<metric::Data>) -> (MetricKind, Vec<ReceivedDataPoint>) {
+    match data {
+        Some(metric::Data::Gauge(gauge)) => (
+            MetricKind::Gauge,
+            gauge
+                .data_points
+                .into_iter()
+                .map(decode_number_point)
+                .collect(),
+        ),
+        Some(metric::Data::Sum(sum)) => (
+            MetricKind::Sum,
+            sum.data_points
+                .into_iter()
+                .map(decode_number_point)
+                .collect(),
+        ),
+        Some(metric::Data::Histogram(_)) | Some(metric::Data::ExponentialHistogram(_)) => {
+            (MetricKind::Histogram, Vec::new())
+        }
+        _ => (MetricKind::Other, Vec::new()),
+    }
+}
+
+fn decode_number_point(point: NumberDataPoint) -> ReceivedDataPoint {
+    let attributes = point
+        .attributes
+        .into_iter()
+        .filter_map(|kv| {
+            let value = kv.value?.value?;
+            let text = match value {
+                any_value::Value::StringValue(s) => s,
+                any_value::Value::IntValue(i) => i.to_string(),
+                any_value::Value::DoubleValue(d) => d.to_string(),
+                any_value::Value::BoolValue(b) => b.to_string(),
+                other => format!("{other:?}"),
+            };
+            Some((kv.key, text))
+        })
+        .collect();
+    let (int_value, double_value) = match point.value {
+        Some(number_data_point::Value::AsInt(v)) => (Some(v), None),
+        Some(number_data_point::Value::AsDouble(v)) => (None, Some(v)),
+        None => (None, None),
+    };
+    ReceivedDataPoint {
+        attributes,
+        int_value,
+        double_value,
+    }
+}
+
+/// Metrics export to `endpoint` every 100 ms, with a 1 s timeout.
+pub fn metrics_export_to(endpoint: &str) -> MetricsExportConfig {
+    MetricsExportConfig {
+        endpoint: Some(endpoint.to_string()),
+        service_name: "event-management".to_string(),
+        timeout: Duration::from_secs(1),
+        interval: Duration::from_millis(100),
+    }
 }
 
 /// Export to `endpoint` every 100 ms, with a 1 s timeout.
