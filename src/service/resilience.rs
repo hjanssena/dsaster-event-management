@@ -4,7 +4,7 @@
 //! becomes `503` with `Retry-After`, never `500`.
 
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::Rng;
@@ -14,6 +14,7 @@ use tracing::warn;
 use crate::api::middleware::request_deadline;
 use crate::config::{BreakerConfig, RetryConfig};
 use crate::core::error::AppError;
+use crate::metrics::ResilienceMetrics;
 
 /// What one attempt of a call produced.
 #[derive(Debug)]
@@ -38,12 +39,29 @@ enum BreakerState {
     HalfOpen { trial_in_flight: bool },
 }
 
+/// Numeric code exported as `circuit_breaker.state{dependency}` (ADR-012):
+/// `0` closed, `1` half-open, `2` open.
+fn state_code(state: BreakerState) -> u64 {
+    match state {
+        BreakerState::Closed { .. } => 0,
+        BreakerState::HalfOpen { .. } => 1,
+        BreakerState::Open { until } => {
+            if Instant::now() < until {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
 /// Retries and a circuit breaker for one service. Shared by every call to it.
 pub struct Resilience {
     service: &'static str,
     retry: RetryConfig,
     breaker: BreakerConfig,
-    state: Mutex<BreakerState>,
+    state: Arc<Mutex<BreakerState>>,
+    metrics: ResilienceMetrics,
 }
 
 /// Whole seconds in `duration`, rounded up, at least 1.
@@ -54,12 +72,38 @@ fn ceil_seconds(duration: Duration) -> u64 {
 
 impl Resilience {
     pub fn new(service: &'static str, retry: RetryConfig, breaker: BreakerConfig) -> Self {
+        Self::with_metrics(service, retry, breaker, ResilienceMetrics::noop())
+    }
+
+    /// Like [`Resilience::new`], registering `circuit_breaker.state` and
+    /// counting `resilience.retries` for `service` (ADR-012).
+    pub fn with_metrics(
+        service: &'static str,
+        retry: RetryConfig,
+        breaker: BreakerConfig,
+        metrics: ResilienceMetrics,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(BreakerState::Closed { failures: 0 }));
+        let weak = Arc::downgrade(&state);
+        metrics.register_breaker(service, move || {
+            let state = weak.upgrade()?;
+            let guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Some(state_code(*guard))
+        });
         Self {
             service,
             retry,
             breaker,
-            state: Mutex::new(BreakerState::Closed { failures: 0 }),
+            state,
+            metrics,
         }
+    }
+
+    /// Current circuit breaker state code: `0` closed, `1` half-open, `2` open.
+    pub fn breaker_state_code(&self) -> u64 {
+        state_code(*self.state())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, BreakerState> {
@@ -183,6 +227,10 @@ impl Resilience {
                 }
                 None => attempt_timeout,
             };
+
+            if number > 1 {
+                self.metrics.record_retry(self.service);
+            }
 
             match attempt(timeout).await {
                 Outcome::Success(value) => {
@@ -458,5 +506,19 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(trial.await.unwrap().unwrap(), 1);
         assert_eq!(run(&resilience, vec![ok]).await.1, 1);
+    }
+
+    #[tokio::test]
+    async fn breaker_state_code_transitions_closed_open_half_open_closed() {
+        let resilience = resilience(1, 2, 80);
+        assert_eq!(resilience.breaker_state_code(), 0);
+        let _ = run(&resilience, vec![transient]).await;
+        assert_eq!(resilience.breaker_state_code(), 0);
+        let _ = run(&resilience, vec![transient]).await;
+        assert_eq!(resilience.breaker_state_code(), 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(resilience.breaker_state_code(), 1);
+        assert_eq!(run(&resilience, vec![ok]).await.1, 1);
+        assert_eq!(resilience.breaker_state_code(), 0);
     }
 }

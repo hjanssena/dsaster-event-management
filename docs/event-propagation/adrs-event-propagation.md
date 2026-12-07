@@ -591,7 +591,7 @@ Today the tests run on `MockEventRepository`, an in-memory `HashMap` that re-imp
 
 | Status | Date | Capability |
 |---|---|---|
-| Accepted, amended 2026-12-03 (three times) | 2026-12-02 | All (observability) |
+| Accepted, amended 2026-12-03 (three times), 2026-12-04 and 2026-12-07 | 2026-12-02 | All (observability) |
 
 ### Context
 
@@ -729,4 +729,20 @@ Spans show what ran, not what stopped running: a stalled outbox relay or publish
 - **Cardinality rule.** No metric attribute holds an identifier (`event`, `event_id`, `organizer`, `organizer_id`, `venue`, `venue_id`, `key`, `idempotency_key`, `outbox_id`).
 - **No duplicates of Tempo span metrics.** Event Service exports no HTTP request duration histogram and no outbox sent/failed counters; Tempo derives those from spans.
 - **Graceful shutdown.** After `api::serve` finishes in-flight requests, `Metrics::shutdown` flushes the final metric batch on a blocking thread (bounded by `OTEL_EXPORTER_OTLP_TIMEOUT_MS`) alongside `Telemetry::shutdown`. Failure or timeout logs a `WARN` and never holds up exit.
+
+### Amendment - 2026-12-07 (Dependency and rejection metrics, #55)
+
+Span metrics and propagation health gauges still hide why requests fail when a breaker short-circuits, the PostgreSQL pool saturates, `JWT_SECRET` disagrees with Auth Service, or organizers hit locked events. Event Service exports six additional metrics over the existing OTLP/HTTP metrics pipeline (no new environment variables or crates):
+
+- **Dependency resilience metrics** (per outgoing `dependency`, e.g. `venue-service`):
+  - `circuit_breaker.state{dependency}`: observable gauge reporting `0` closed, `1` half-open (including once an open window has elapsed and a trial call is due), and `2` open.
+  - `resilience.retries{dependency}`: counter incremented by `1` for each retry attempt (attempt 2+) actually executed.
+- **Database connection pool metrics:**
+  - `db.pool.connections{state}`: observable gauge reporting `state="idle"` (`num_idle()`) and `state="used"` (`size() - num_idle()`) from the `sqlx::PgPool` in memory, without executing a SQL query.
+  - `db.pool.acquire_timeouts`: counter incremented by `1` whenever acquiring a connection fails with a pool acquire timeout (`DbErr::ConnectionAcquire(ConnAcquireErr::Timeout)` or `sqlx::Error::PoolTimedOut`).
+- **Rejection counters:**
+  - `events.edits_rejected{reason}`: counter on authoring and edit operations (`create_event`, `patch_event`, `set_sales_window`, `set_venue`, `schedule_event`) with `reason` in `locked` (`409`), `validation` (`422` or service-level `400`), `not_found` (`404`), or `forbidden` (`403`). Read endpoints and `5xx` errors are excluded.
+  - `auth.rejected{reason}`: counter on bearer authentication failures with `reason` in `expired`, `bad_signature`, `bad_alg`, `malformed`, or `missing`. Recording the reason never changes the generic `401` response body (ADR-007), and anonymous calls to public endpoints (`MaybeAuthenticated`) do not count as `missing`.
+- **Temporality & isolation:** `MetricExporter` pins `Temporality::Cumulative` in code so `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` has no effect. All metric handles are owned by `Metrics` with no global meter provider, keeping parallel tests isolated. All six metrics obey the cardinality rule: no identifier attribute (`event`, `organizer`, `venue`, `key`, `outbox_id`) is ever attached.
+
 

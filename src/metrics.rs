@@ -1,4 +1,5 @@
-//! Propagation health, process, and build metrics over OTLP/HTTP (ADR-012).
+//! Propagation health, dependency, rejection, process, and build metrics over
+//! OTLP/HTTP (ADR-012).
 //!
 //! When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, a [`PeriodicReader`] exports
 //! metrics to `<endpoint>/v1/metrics` every `OTEL_METRICS_EXPORT_INTERVAL_MS`:
@@ -6,6 +7,11 @@
 //! - Propagation gauges (`outbox.unsent`, `outbox.oldest_unsent.age`,
 //!   `publish_job.due`), read on each export by one small SQL query.
 //! - Counter `publish_job.events.published`, incremented by the publish job.
+//! - Dependency metrics: `circuit_breaker.state{dependency}` (`0`/`1`/`2`),
+//!   `resilience.retries{dependency}`, `db.pool.connections{state=idle|used}`,
+//!   and `db.pool.acquire_timeouts`.
+//! - Rejection metrics: `events.edits_rejected{reason}` and
+//!   `auth.rejected{reason}`.
 //! - Process metrics (`process.cpu.time`, `process.memory.usage`) from
 //!   `/proc/self` on Linux, and `service.info{service.version}` = `1`.
 //!
@@ -20,7 +26,8 @@ use std::time::{Duration, Instant};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Meter, MeterProvider};
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+use sea_orm::DatabaseConnection;
 use tokio::runtime::Handle;
 use tracing::{error, warn};
 
@@ -39,6 +46,163 @@ const AT_CLKTCK: usize = 17;
 
 /// Standard Linux `USER_HZ` fallback when `/proc/self/auxv` cannot be read.
 const DEFAULT_CLK_TCK: f64 = 100.0;
+
+/// Reason an event authoring or edit request was rejected (ADR-012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditRejectionReason {
+    /// `409`: scheduled event whose sales window has opened.
+    Locked,
+    /// `422` or service-level `400`: domain or input validation failure.
+    Validation,
+    /// `404`: unknown event or event owned by another organizer.
+    NotFound,
+    /// `403`: caller role is not `ORGANIZER`.
+    Forbidden,
+}
+
+impl EditRejectionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::Validation => "validation",
+            Self::NotFound => "not_found",
+            Self::Forbidden => "forbidden",
+        }
+    }
+}
+
+/// Reason a bearer authentication check was rejected (ADR-012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectionReason {
+    /// JWT `exp` is in the past.
+    Expired,
+    /// JWT signature did not verify against `JWT_SECRET`.
+    BadSignature,
+    /// JWT header specified a disallowed or missing algorithm.
+    BadAlg,
+    /// Token could not be decoded, missed required claims, or had a non-UUID `sub`.
+    Malformed,
+    /// Protected endpoint received no `Authorization: Bearer <token>` header.
+    Missing,
+}
+
+impl AuthRejectionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::BadSignature => "bad_signature",
+            Self::BadAlg => "bad_alg",
+            Self::Malformed => "malformed",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// Callback reading the current circuit breaker state (`0` closed, `1`
+/// half-open, `2` open), or `None` once the owning `Resilience` is dropped.
+type BreakerReader = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+type BreakerRegistry = Arc<Mutex<Vec<(&'static str, BreakerReader)>>>;
+
+/// Lightweight handle passed to `Resilience` to report `circuit_breaker.state`
+/// and `resilience.retries` per outgoing dependency (ADR-012).
+#[derive(Clone, Default)]
+pub struct ResilienceMetrics {
+    retries: Option<Counter<u64>>,
+    breakers: Option<BreakerRegistry>,
+}
+
+impl ResilienceMetrics {
+    /// A no-op handle used when metrics export is disabled or in tests that do
+    /// not assert on resilience metrics.
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Registers a breaker state reader for `dependency`.
+    pub fn register_breaker<F>(&self, dependency: &'static str, reader: F)
+    where
+        F: Fn() -> Option<u64> + Send + Sync + 'static,
+    {
+        if let Some(breakers) = &self.breakers {
+            breakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((dependency, Arc::new(reader)));
+        }
+    }
+
+    /// Increments `resilience.retries{dependency}` by 1.
+    pub fn record_retry(&self, dependency: &'static str) {
+        if let Some(counter) = &self.retries {
+            counter.add(1, &[KeyValue::new("dependency", dependency)]);
+        }
+    }
+}
+
+/// Lightweight handle for recording `db.pool.acquire_timeouts` (ADR-012).
+#[derive(Clone, Default)]
+pub struct DbMetrics {
+    acquire_timeouts: Option<Counter<u64>>,
+}
+
+impl DbMetrics {
+    /// A no-op handle used when metrics export is disabled or in tests that do
+    /// not assert on database pool metrics.
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Increments `db.pool.acquire_timeouts` by 1.
+    pub fn record_acquire_timeout(&self) {
+        if let Some(counter) = &self.acquire_timeouts {
+            counter.add(1, &[]);
+        }
+    }
+}
+
+/// Lightweight handle passed to `EventService` to record
+/// `events.edits_rejected{reason}` (ADR-012).
+#[derive(Clone, Default)]
+pub struct EventMetrics {
+    edits_rejected: Option<Counter<u64>>,
+}
+
+impl EventMetrics {
+    /// A no-op handle used when metrics export is disabled or in tests that do
+    /// not assert on event rejection metrics.
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Increments `events.edits_rejected{reason}` by 1.
+    pub fn record_edit_rejected(&self, reason: EditRejectionReason) {
+        if let Some(counter) = &self.edits_rejected {
+            counter.add(1, &[KeyValue::new("reason", reason.as_str())]);
+        }
+    }
+}
+
+/// Lightweight handle passed to `Hs256TokenVerifier` and `Authenticated` to
+/// record `auth.rejected{reason}` (ADR-012).
+#[derive(Clone, Default)]
+pub struct AuthMetrics {
+    rejected: Option<Counter<u64>>,
+}
+
+impl AuthMetrics {
+    /// A no-op handle used when metrics export is disabled or in tests that do
+    /// not assert on auth rejection metrics.
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    /// Increments `auth.rejected{reason}` by 1.
+    pub fn record_rejected(&self, reason: AuthRejectionReason) {
+        if let Some(counter) = &self.rejected {
+            counter.add(1, &[KeyValue::new("reason", reason.as_str())]);
+        }
+    }
+}
 
 /// Lightweight handle passed to `publish_job` to record published events
 /// without relying on a global OpenTelemetry meter provider.
@@ -62,6 +226,16 @@ impl PublishMetrics {
     }
 }
 
+/// Handles produced when registering all service metrics on a meter.
+#[derive(Clone, Default)]
+struct MetricHandles {
+    publish: PublishMetrics,
+    resilience: ResilienceMetrics,
+    db: DbMetrics,
+    event: EventMetrics,
+    auth: AuthMetrics,
+}
+
 /// What `main.rs` keeps for the life of the process: the meter provider, which
 /// owns the periodic reader and observable gauge callbacks.
 ///
@@ -70,7 +244,7 @@ impl PublishMetrics {
 pub struct Metrics {
     provider: Option<SdkMeterProvider>,
     flush_timeout: Duration,
-    publish: PublishMetrics,
+    handles: MetricHandles,
     export_error: Option<String>,
 }
 
@@ -82,7 +256,27 @@ impl Metrics {
 
     /// Handle for `publish_job` to increment `publish_job.events.published`.
     pub fn publish_handle(&self) -> PublishMetrics {
-        self.publish.clone()
+        self.handles.publish.clone()
+    }
+
+    /// Handle for `Resilience` to export breaker state and retry counts.
+    pub fn resilience_handle(&self) -> ResilienceMetrics {
+        self.handles.resilience.clone()
+    }
+
+    /// Handle for recording PostgreSQL pool acquire timeouts.
+    pub fn db_handle(&self) -> DbMetrics {
+        self.handles.db.clone()
+    }
+
+    /// Handle for `EventService` to record rejected edit reasons.
+    pub fn event_handle(&self) -> EventMetrics {
+        self.handles.event.clone()
+    }
+
+    /// Handle for `Hs256TokenVerifier` and `Authenticated` to record auth rejections.
+    pub fn auth_handle(&self) -> AuthMetrics {
+        self.handles.auth.clone()
     }
 
     /// Why metric export is off although an endpoint is set, if it is.
@@ -139,7 +333,7 @@ pub fn build(
         return Metrics {
             provider: None,
             flush_timeout: export.timeout,
-            publish: PublishMetrics::noop(),
+            handles: MetricHandles::default(),
             export_error: None,
         };
     };
@@ -150,7 +344,7 @@ pub fn build(
             return Metrics {
                 provider: None,
                 flush_timeout: export.timeout,
-                publish: PublishMetrics::noop(),
+                handles: MetricHandles::default(),
                 export_error: Some(err),
             };
         }
@@ -162,12 +356,12 @@ pub fn build(
         .build();
 
     let meter = provider.meter(METER_NAME);
-    let publish = register_instruments(&meter, repo, visibility_lead_days, runtime);
+    let handles = register_instruments(&meter, repo, visibility_lead_days, runtime);
 
     Metrics {
         provider: Some(provider),
         flush_timeout: export.timeout,
-        publish,
+        handles,
         export_error: None,
     }
 }
@@ -181,6 +375,7 @@ fn periodic_reader(
 ) -> Result<PeriodicReader<opentelemetry_otlp::MetricExporter>, String> {
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
+        .with_temporality(Temporality::Cumulative)
         .with_endpoint(format!("{endpoint}{METRICS_PATH}"))
         .with_protocol(Protocol::HttpBinary)
         .with_timeout(export.timeout)
@@ -251,15 +446,38 @@ impl PropagationCache {
 }
 
 /// Registers propagation health gauges (one SQL query per export), the publish
-/// counter, process CPU/memory gauges, and `service.info`.
+/// counter, dependency/pool metrics, edit/auth rejection counters, process
+/// CPU/memory gauges, and `service.info`.
 fn register_instruments(
     meter: &Meter,
     repo: PropagationRepository,
     visibility_lead_days: u32,
     runtime: Handle,
-) -> PublishMetrics {
+) -> MetricHandles {
+    let pg_pool = match repo.connection() {
+        DatabaseConnection::SqlxPostgresPoolConnection(_) => {
+            Some(repo.connection().get_postgres_connection_pool().clone())
+        }
+        _ => None,
+    };
+
+    let db_acquire_timeouts = meter
+        .u64_counter("db.pool.acquire_timeouts")
+        .with_unit("{timeout}")
+        .with_description("PostgreSQL connection pool acquire timeout errors")
+        .build();
+    let db_metrics = DbMetrics {
+        acquire_timeouts: Some(db_acquire_timeouts),
+    };
+
     // 1. Propagation health gauges — read together in one SQL query per export.
-    let cache = Arc::new(PropagationCache::new(repo, visibility_lead_days, runtime));
+    let cache_repo =
+        PropagationRepository::with_metrics(repo.connection().clone(), db_metrics.clone());
+    let cache = Arc::new(PropagationCache::new(
+        cache_repo,
+        visibility_lead_days,
+        runtime,
+    ));
 
     let unsent_cache = Arc::clone(&cache);
     let _outbox_unsent = meter
@@ -341,8 +559,72 @@ fn register_instruments(
         })
         .build();
 
-    PublishMetrics {
-        published: Some(published_counter),
+    // 5. Dependency resilience metrics — breaker state gauge and retry counter.
+    let breakers: BreakerRegistry = Arc::new(Mutex::new(Vec::new()));
+    let observed_breakers = Arc::clone(&breakers);
+    let _circuit_breaker_state = meter
+        .u64_observable_gauge("circuit_breaker.state")
+        .with_description("Circuit breaker state per dependency (0 closed, 1 half-open, 2 open)")
+        .with_callback(move |observer| {
+            let entries = observed_breakers.lock().unwrap_or_else(|e| e.into_inner());
+            for (dependency, read_state) in entries.iter() {
+                if let Some(state) = read_state() {
+                    observer.observe(state, &[KeyValue::new("dependency", *dependency)]);
+                }
+            }
+        })
+        .build();
+
+    let resilience_retries = meter
+        .u64_counter("resilience.retries")
+        .with_unit("{retry}")
+        .with_description("Outgoing call retry attempts executed per dependency")
+        .build();
+
+    // 6. Database connection pool usage and acquire timeouts.
+    let _db_pool_connections = meter
+        .u64_observable_gauge("db.pool.connections")
+        .with_unit("{connection}")
+        .with_description("PostgreSQL pool connections by state (idle or used)")
+        .with_callback(move |observer| {
+            if let Some(pool) = &pg_pool {
+                let total = u64::from(pool.size());
+                let idle = u64::try_from(pool.num_idle()).unwrap_or(total).min(total);
+                let used = total.saturating_sub(idle);
+                observer.observe(idle, &[KeyValue::new("state", "idle")]);
+                observer.observe(used, &[KeyValue::new("state", "used")]);
+            }
+        })
+        .build();
+
+    // 7. Rejection counters — event edits and bearer authentication.
+    let edits_rejected = meter
+        .u64_counter("events.edits_rejected")
+        .with_unit("{rejection}")
+        .with_description("Rejected event authoring and edit requests by reason")
+        .build();
+
+    let auth_rejected = meter
+        .u64_counter("auth.rejected")
+        .with_unit("{rejection}")
+        .with_description("Rejected bearer authentication attempts by reason")
+        .build();
+
+    MetricHandles {
+        publish: PublishMetrics {
+            published: Some(published_counter),
+        },
+        resilience: ResilienceMetrics {
+            retries: Some(resilience_retries),
+            breakers: Some(breakers),
+        },
+        db: db_metrics,
+        event: EventMetrics {
+            edits_rejected: Some(edits_rejected),
+        },
+        auth: AuthMetrics {
+            rejected: Some(auth_rejected),
+        },
     }
 }
 
@@ -456,8 +738,27 @@ mod tests {
     }
 
     #[test]
-    fn noop_publish_metrics_does_not_panic() {
-        let handle = PublishMetrics::noop();
-        handle.record_published(3);
+    fn noop_handles_do_not_panic() {
+        PublishMetrics::noop().record_published(3);
+        let resilience = ResilienceMetrics::noop();
+        resilience.register_breaker("venue-service", || Some(0));
+        resilience.record_retry("venue-service");
+        DbMetrics::noop().record_acquire_timeout();
+        EventMetrics::noop().record_edit_rejected(EditRejectionReason::Locked);
+        AuthMetrics::noop().record_rejected(AuthRejectionReason::Expired);
+    }
+
+    #[test]
+    fn rejection_reason_labels_match_contract() {
+        assert_eq!(EditRejectionReason::Locked.as_str(), "locked");
+        assert_eq!(EditRejectionReason::Validation.as_str(), "validation");
+        assert_eq!(EditRejectionReason::NotFound.as_str(), "not_found");
+        assert_eq!(EditRejectionReason::Forbidden.as_str(), "forbidden");
+
+        assert_eq!(AuthRejectionReason::Expired.as_str(), "expired");
+        assert_eq!(AuthRejectionReason::BadSignature.as_str(), "bad_signature");
+        assert_eq!(AuthRejectionReason::BadAlg.as_str(), "bad_alg");
+        assert_eq!(AuthRejectionReason::Malformed.as_str(), "malformed");
+        assert_eq!(AuthRejectionReason::Missing.as_str(), "missing");
     }
 }
