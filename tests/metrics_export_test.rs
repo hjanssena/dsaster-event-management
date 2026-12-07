@@ -6,23 +6,43 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use sea_orm::{Database, TransactionTrait};
+use serde_json::json;
 use tokio::runtime::Handle;
+use uuid::Uuid;
 
-use eventManagement_api::config::{IdempotencyConfig, MetricsExportConfig, PublishJobConfig};
+use eventManagement_api::api;
+use eventManagement_api::config::{
+    BreakerConfig, DbConfig, HttpConfig, IdempotencyConfig, MetricsExportConfig, PublishJobConfig,
+    RetryConfig,
+};
+use eventManagement_api::db;
 use eventManagement_api::metrics::{self, Metrics};
 use eventManagement_api::model::event;
-use eventManagement_api::repository::PropagationRepository;
-use eventManagement_api::service::publish_job;
+use eventManagement_api::repository::{PropagationRepository, SeaOrmEventRepository};
+use eventManagement_api::service::resilience::Resilience;
+use eventManagement_api::service::{
+    EventService, Hs256TokenVerifier, HttpVenueClient, VenueClient, publish_job,
+    token_verifier::INVALID_TOKEN_MESSAGE,
+};
+use eventManagement_api::{AppState, api::auth::MISSING_TOKEN_MESSAGE};
 
-use common::auth::ORGANIZER_ID;
+use common::auth::{
+    ORGANIZER_ID, bearer, expired_token, hs512_token, organizer_bearer, organizer_token, secret,
+    venue_owner_bearer, wrong_secret_token,
+};
 use common::db::TestDb;
-use common::fixtures::{days, insert, now, scheduled, zone};
+use common::fixtures::{days, draft, insert, now, published, scheduled, started, zone};
 use common::kafka::{publisher, topic, unreachable_publisher};
 use common::otlp_stub::{
     MetricKind, OtlpStub, ReceivedMetric, Scripted, fast_retry, metrics_export_to,
 };
+use common::venue_stub::VenueStub;
+use common::{json_request, send};
 
 /// Visibility lead days used across these tests (matches default).
 const LEAD_DAYS: u32 = 10;
@@ -65,6 +85,83 @@ fn latest_u64(metrics: &[ReceivedMetric], name: &str) -> Option<u64> {
 
 fn latest_f64(metrics: &[ReceivedMetric], name: &str) -> Option<f64> {
     latest_metric(metrics, name)?.points.first()?.as_f64()
+}
+
+fn latest_labeled_u64(
+    metrics: &[ReceivedMetric],
+    name: &str,
+    attr_key: &str,
+    attr_val: &str,
+) -> Option<u64> {
+    metrics
+        .iter()
+        .rev()
+        .filter(|m| m.name == name)
+        .find_map(|m| {
+            m.points
+                .iter()
+                .find(|p| p.attributes.get(attr_key).map(String::as_str) == Some(attr_val))
+                .and_then(|p| p.as_u64())
+        })
+}
+
+fn assert_no_forbidden_id_attributes(metrics: &[ReceivedMetric]) {
+    for metric in metrics {
+        for point in &metric.points {
+            for key in point.attributes.keys() {
+                assert!(
+                    !FORBIDDEN_ID_ATTRIBUTES.contains(&key.as_str()),
+                    "metric {} has forbidden id attribute {:?}",
+                    metric.name,
+                    key
+                );
+            }
+        }
+    }
+}
+
+/// Builds the real Axum router wired to `metrics` handles, matching `main.rs`.
+fn app_with_metrics(conn: &sea_orm::DatabaseConnection, metrics: &Metrics) -> axum::Router {
+    let repo = Arc::new(SeaOrmEventRepository::new(conn.clone()));
+    let venue_client: Arc<dyn VenueClient> = Arc::new(HttpVenueClient::new(
+        common::NO_VENUE_SERVICE.to_string(),
+        Duration::from_secs(2),
+        Resilience::with_metrics(
+            "venue-service",
+            common::venue_stub::test_retry(),
+            common::venue_stub::test_breaker(),
+            metrics.resilience_handle(),
+        ),
+    ));
+    let event_service = Arc::new(EventService::with_metrics(
+        repo,
+        common::PAGINATION,
+        common::VISIBILITY_LEAD_DAYS,
+        common::IDEMPOTENCY_KEY_TTL,
+        venue_client,
+        metrics.event_handle(),
+        metrics.db_handle(),
+    ));
+    let token_verifier = Arc::new(Hs256TokenVerifier::with_metrics(
+        &secret(),
+        metrics.auth_handle(),
+    ));
+    let state = AppState {
+        db: conn.clone(),
+        event_service,
+        token_verifier,
+        auth_metrics: metrics.auth_handle(),
+        ticket_db: None,
+        search_db: None,
+    };
+    api::build_router(
+        state,
+        &HttpConfig {
+            request_timeout: Duration::from_secs(10),
+            retry_after_seconds: 2,
+            public_base_path: String::new(),
+        },
+    )
 }
 
 async fn shutdown_metrics(m: Metrics) -> Result<(), String> {
@@ -327,6 +424,378 @@ async fn failed_metric_export_retries_and_succeeds() {
         statuses.len() >= 2 && statuses[0] == 503 && statuses.contains(&200),
         "expected 503 followed by 200 retry, got {statuses:?}"
     );
+
+    shutdown_metrics(exporter).await.unwrap();
+}
+
+#[tokio::test]
+async fn circuit_breaker_state_and_resilience_retries_are_exported() {
+    let db = TestDb::new().await;
+    let repo = PropagationRepository::new(db.conn.clone());
+    let venue = VenueStub::start().await;
+    let venue_id = Uuid::new_v4();
+    venue.add_fixture_venue(venue_id);
+
+    let stub = OtlpStub::start();
+    let exporter = metrics::build(
+        &metrics_export_to(&stub.url),
+        &fast_retry(),
+        repo,
+        LEAD_DAYS,
+        Handle::current(),
+    );
+
+    let client = HttpVenueClient::new(
+        venue.url.clone(),
+        Duration::from_secs(2),
+        Resilience::with_metrics(
+            "venue-service",
+            RetryConfig {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(5),
+            },
+            BreakerConfig {
+                failure_threshold: 2,
+                open_duration: Duration::from_millis(300),
+            },
+            exporter.resilience_handle(),
+        ),
+    );
+    let token = organizer_token(ORGANIZER_ID);
+
+    // 1. Breaker starts closed (0).
+    let initial = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "circuit_breaker.state", "dependency", "venue-service")
+                == Some(0)
+        })
+        .await;
+    assert_eq!(
+        latest_labeled_u64(
+            &initial,
+            "circuit_breaker.state",
+            "dependency",
+            "venue-service"
+        ),
+        Some(0)
+    );
+
+    // 2. A 503 followed by 200 retries once, incrementing resilience.retries by 1.
+    venue.script(&[Scripted::status(503)]);
+    client.latest_map(venue_id, &token).await.unwrap();
+    let after_retry = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "resilience.retries", "dependency", "venue-service") == Some(1)
+        })
+        .await;
+    assert_eq!(
+        latest_labeled_u64(
+            &after_retry,
+            "resilience.retries",
+            "dependency",
+            "venue-service"
+        ),
+        Some(1)
+    );
+
+    // 3. Two consecutive 500s hit failure_threshold = 2 and open the breaker (2).
+    venue.script(&[Scripted::status(500), Scripted::status(500)]);
+    assert!(client.latest_map(venue_id, &token).await.is_err());
+    assert!(client.latest_map(venue_id, &token).await.is_err());
+    let opened = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "circuit_breaker.state", "dependency", "venue-service")
+                == Some(2)
+        })
+        .await;
+    assert_eq!(
+        latest_labeled_u64(
+            &opened,
+            "circuit_breaker.state",
+            "dependency",
+            "venue-service"
+        ),
+        Some(2)
+    );
+
+    // 4. After open_duration elapses and a trial succeeds, breaker returns to closed (0).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    client.latest_map(venue_id, &token).await.unwrap();
+    let closed = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "circuit_breaker.state", "dependency", "venue-service")
+                == Some(0)
+        })
+        .await;
+    assert_eq!(
+        latest_labeled_u64(
+            &closed,
+            "circuit_breaker.state",
+            "dependency",
+            "venue-service"
+        ),
+        Some(0)
+    );
+    assert_no_forbidden_id_attributes(&closed);
+
+    shutdown_metrics(exporter).await.unwrap();
+}
+
+#[tokio::test]
+async fn db_pool_connections_and_acquire_timeouts_are_exported() {
+    let db = TestDb::new().await;
+
+    // A real 1-connection pool with a short acquire timeout so we can saturate it.
+    let mut options = db::connect_options(
+        db.url(),
+        &DbConfig {
+            pool_acquire_timeout: Duration::from_millis(80),
+            statement_timeout: Duration::from_secs(5),
+        },
+    );
+    options.max_connections(1).sqlx_logging(false);
+    let tight_conn = Database::connect(options).await.unwrap();
+
+    let stub = OtlpStub::start();
+    let exporter = metrics::build(
+        &metrics_export_to(&stub.url),
+        &fast_retry(),
+        PropagationRepository::new(tight_conn.clone()),
+        LEAD_DAYS,
+        Handle::current(),
+    );
+
+    // 1. Both idle and used pool gauges are exported.
+    let pool_metrics = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "db.pool.connections", "state", "idle").is_some()
+                && latest_labeled_u64(ms, "db.pool.connections", "state", "used").is_some()
+        })
+        .await;
+    assert!(latest_labeled_u64(&pool_metrics, "db.pool.connections", "state", "idle").is_some());
+    assert!(latest_labeled_u64(&pool_metrics, "db.pool.connections", "state", "used").is_some());
+
+    // 2. Hold the single connection in a transaction; a request times out acquiring
+    //    from the pool (503) and increments db.pool.acquire_timeouts.
+    let app = app_with_metrics(&tight_conn, &exporter);
+    let txn = tight_conn.begin().await.unwrap();
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/events")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (status, _) = send(&app, req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    txn.rollback().await.unwrap();
+
+    let after = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_u64(ms, "db.pool.acquire_timeouts").is_some_and(|n| n >= 1)
+        })
+        .await;
+    assert!(latest_u64(&after, "db.pool.acquire_timeouts").unwrap() >= 1);
+    assert_no_forbidden_id_attributes(&after);
+
+    shutdown_metrics(exporter).await.unwrap();
+    tight_conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_edit_rejections_are_counted_by_reason() {
+    let db = TestDb::new().await;
+    let locked_ev = insert(&db.conn, started(ORGANIZER_ID)).await;
+    let draft_ev = insert(&db.conn, draft(ORGANIZER_ID)).await;
+    let other_ev = insert(&db.conn, draft(Uuid::new_v4())).await;
+
+    let stub = OtlpStub::start();
+    let exporter = metrics::build(
+        &metrics_export_to(&stub.url),
+        &fast_retry(),
+        PropagationRepository::new(db.conn.clone()),
+        LEAD_DAYS,
+        Handle::current(),
+    );
+    let app = app_with_metrics(&db.conn, &exporter);
+    let owner = organizer_bearer(ORGANIZER_ID);
+    let venue_owner = venue_owner_bearer();
+
+    // 409 locked
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PATCH",
+            &format!("/api/v1/events/{}", locked_ev.id),
+            Some(&owner),
+            None,
+            &json!({"description": "too late"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 422 validation
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PATCH",
+            &format!("/api/v1/events/{}", draft_ev.id),
+            Some(&owner),
+            None,
+            &json!({"name": "   "}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 404 not_found (another organizer's event)
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PATCH",
+            &format!("/api/v1/events/{}", other_ev.id),
+            Some(&owner),
+            None,
+            &json!({"description": "not mine"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 403 forbidden (non-organizer role)
+    let (status, _) = send(
+        &app,
+        json_request(
+            "PATCH",
+            &format!("/api/v1/events/{}", draft_ev.id),
+            Some(&venue_owner),
+            None,
+            &json!({"description": "wrong role"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Read rejections (404 / 403) must NOT increment events.edits_rejected.
+    let read_missing = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/events/{}", Uuid::new_v4()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, read_missing).await.0, StatusCode::NOT_FOUND);
+    let read_forbidden = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/events/mine")
+        .header("authorization", &venue_owner)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, read_forbidden).await.0, StatusCode::FORBIDDEN);
+
+    let received = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "events.edits_rejected", "reason", "locked") == Some(1)
+                && latest_labeled_u64(ms, "events.edits_rejected", "reason", "validation")
+                    == Some(1)
+                && latest_labeled_u64(ms, "events.edits_rejected", "reason", "not_found") == Some(1)
+                && latest_labeled_u64(ms, "events.edits_rejected", "reason", "forbidden") == Some(1)
+        })
+        .await;
+    assert_eq!(
+        latest_labeled_u64(&received, "events.edits_rejected", "reason", "locked"),
+        Some(1)
+    );
+    assert_eq!(
+        latest_labeled_u64(&received, "events.edits_rejected", "reason", "validation"),
+        Some(1)
+    );
+    assert_eq!(
+        latest_labeled_u64(&received, "events.edits_rejected", "reason", "not_found"),
+        Some(1)
+    );
+    assert_eq!(
+        latest_labeled_u64(&received, "events.edits_rejected", "reason", "forbidden"),
+        Some(1)
+    );
+    assert_no_forbidden_id_attributes(&received);
+
+    shutdown_metrics(exporter).await.unwrap();
+}
+
+#[tokio::test]
+async fn auth_rejections_are_counted_by_reason_and_anonymous_reads_are_excluded() {
+    let db = TestDb::new().await;
+    let public_ev = insert(&db.conn, published(ORGANIZER_ID, 5)).await;
+
+    let stub = OtlpStub::start();
+    let exporter = metrics::build(
+        &metrics_export_to(&stub.url),
+        &fast_retry(),
+        PropagationRepository::new(db.conn.clone()),
+        LEAD_DAYS,
+        Handle::current(),
+    );
+    let app = app_with_metrics(&db.conn, &exporter);
+
+    let cases = [
+        (
+            Some(bearer(&expired_token(ORGANIZER_ID))),
+            INVALID_TOKEN_MESSAGE,
+        ),
+        (
+            Some(bearer(&wrong_secret_token(ORGANIZER_ID))),
+            INVALID_TOKEN_MESSAGE,
+        ),
+        (
+            Some(bearer(&hs512_token(ORGANIZER_ID))),
+            INVALID_TOKEN_MESSAGE,
+        ),
+        (Some(bearer("not-a-jwt")), INVALID_TOKEN_MESSAGE),
+        (None, MISSING_TOKEN_MESSAGE),
+    ];
+
+    for (auth_header, expected_message) in cases {
+        let mut req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/v1/events/mine");
+        if let Some(header) = auth_header {
+            req = req.header("authorization", header);
+        }
+        let (status, body) = send(&app, req.body(axum::body::Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], expected_message);
+    }
+
+    // Anonymous read on a public endpoint must not count as auth.rejected{reason="missing"}.
+    let anon = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/events/{}", public_ev.id))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, anon).await.0, StatusCode::OK);
+
+    let received = stub
+        .wait_for_metrics(DELIVERY, |ms| {
+            latest_labeled_u64(ms, "auth.rejected", "reason", "expired") == Some(1)
+                && latest_labeled_u64(ms, "auth.rejected", "reason", "bad_signature") == Some(1)
+                && latest_labeled_u64(ms, "auth.rejected", "reason", "bad_alg") == Some(1)
+                && latest_labeled_u64(ms, "auth.rejected", "reason", "malformed") == Some(1)
+                && latest_labeled_u64(ms, "auth.rejected", "reason", "missing") == Some(1)
+        })
+        .await;
+    for reason in [
+        "expired",
+        "bad_signature",
+        "bad_alg",
+        "malformed",
+        "missing",
+    ] {
+        assert_eq!(
+            latest_labeled_u64(&received, "auth.rejected", "reason", reason),
+            Some(1),
+            "unexpected auth.rejected count for reason={reason}"
+        );
+    }
+    assert_no_forbidden_id_attributes(&received);
 
     shutdown_metrics(exporter).await.unwrap();
 }
