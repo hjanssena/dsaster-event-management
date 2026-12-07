@@ -5,13 +5,14 @@
 //! locally: it never calls Auth Service and looks nobody up.
 
 use chrono::{DateTime, Utc};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, errors::ErrorKind};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 use uuid::Uuid;
 
 use crate::config::JwtSecret;
 use crate::core::error::AppError;
+use crate::metrics::{AuthMetrics, AuthRejectionReason};
 
 /// Message of every `401` for a token that was sent but not accepted. It never
 /// says which check failed.
@@ -78,10 +79,28 @@ struct Claims {
 pub struct Hs256TokenVerifier {
     key: DecodingKey,
     validation: Validation,
+    metrics: AuthMetrics,
+}
+
+fn classify_jwt_error(kind: &ErrorKind) -> AuthRejectionReason {
+    match kind {
+        ErrorKind::ExpiredSignature => AuthRejectionReason::Expired,
+        ErrorKind::InvalidSignature => AuthRejectionReason::BadSignature,
+        ErrorKind::InvalidAlgorithm
+        | ErrorKind::InvalidAlgorithmName
+        | ErrorKind::MissingAlgorithm => AuthRejectionReason::BadAlg,
+        _ => AuthRejectionReason::Malformed,
+    }
 }
 
 impl Hs256TokenVerifier {
     pub fn new(secret: &JwtSecret) -> Self {
+        Self::with_metrics(secret, AuthMetrics::noop())
+    }
+
+    /// Like [`Hs256TokenVerifier::new`], counting rejected tokens by reason via
+    /// `metrics` without changing the generic `401` response body (ADR-007, ADR-012).
+    pub fn with_metrics(secret: &JwtSecret, metrics: AuthMetrics) -> Self {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.algorithms = vec![Algorithm::HS256];
         validation.set_required_spec_claims(&["exp"]);
@@ -95,14 +114,19 @@ impl Hs256TokenVerifier {
         Self {
             key: DecodingKey::from_secret(secret.as_bytes()),
             validation,
+            metrics,
         }
     }
 
-    fn decode(&self, token: &str) -> Result<Identity, String> {
+    fn decode(&self, token: &str) -> Result<Identity, (AuthRejectionReason, String)> {
         let data = jsonwebtoken::decode::<Claims>(token, &self.key, &self.validation)
-            .map_err(|err| err.to_string())?;
-        let id = Uuid::parse_str(&data.claims.sub)
-            .map_err(|_| "the sub claim is not a UUID".to_string())?;
+            .map_err(|err| (classify_jwt_error(err.kind()), err.to_string()))?;
+        let id = Uuid::parse_str(&data.claims.sub).map_err(|_| {
+            (
+                AuthRejectionReason::Malformed,
+                "the sub claim is not a UUID".to_string(),
+            )
+        })?;
         Ok(Identity {
             id,
             role: data.claims.role,
@@ -113,8 +137,9 @@ impl Hs256TokenVerifier {
 
 impl TokenVerifier for Hs256TokenVerifier {
     fn verify(&self, token: &str) -> Result<Identity, AppError> {
-        self.decode(token).map_err(|reason| {
-            debug!("Rejected bearer token: {reason}");
+        self.decode(token).map_err(|(reason, detail)| {
+            self.metrics.record_rejected(reason);
+            debug!("Rejected bearer token ({}): {detail}", reason.as_str());
             AppError::Unauthorized(INVALID_TOKEN_MESSAGE.to_string())
         })
     }
@@ -279,5 +304,55 @@ mod tests {
         assert!(identity("organizer").is_organizer());
         assert!(!identity("VENUE_OWNER").is_organizer());
         assert!(!identity("FAN").is_organizer());
+    }
+
+    #[test]
+    fn decode_classifies_rejection_reasons() {
+        let v = verifier();
+        let expired = sign_token(
+            &secret(),
+            Uuid::new_v4(),
+            "ORGANIZER",
+            Utc::now() - Duration::seconds(5),
+        );
+        assert_eq!(
+            v.decode(&expired).unwrap_err().0,
+            AuthRejectionReason::Expired
+        );
+
+        let wrong_secret = sign_token(
+            &JwtSecret::new("wrong-secret"),
+            Uuid::new_v4(),
+            "ORGANIZER",
+            Utc::now() + Duration::hours(1),
+        );
+        assert_eq!(
+            v.decode(&wrong_secret).unwrap_err().0,
+            AuthRejectionReason::BadSignature
+        );
+
+        let wrong_alg = encode(
+            Algorithm::HS512,
+            SECRET,
+            json!({"sub": Uuid::new_v4(), "role": "ORGANIZER", "exp": in_one_hour()}),
+        );
+        assert_eq!(
+            v.decode(&wrong_alg).unwrap_err().0,
+            AuthRejectionReason::BadAlg
+        );
+
+        let bad_sub = encode(
+            Algorithm::HS256,
+            SECRET,
+            json!({"sub": "not-a-uuid", "role": "ORGANIZER", "exp": in_one_hour()}),
+        );
+        assert_eq!(
+            v.decode(&bad_sub).unwrap_err().0,
+            AuthRejectionReason::Malformed
+        );
+        assert_eq!(
+            v.decode("not-a-jwt").unwrap_err().0,
+            AuthRejectionReason::Malformed
+        );
     }
 }

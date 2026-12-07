@@ -135,7 +135,8 @@ async fn rollback_restores_the_initial_tables_and_reapplies() {
     let db = TestDb::new().await;
     insert_draft(&db.conn).await;
 
-    Migrator::down(&db.conn, Some(1)).await.unwrap();
+    // The trace context migration, then the target schema migration.
+    Migrator::down(&db.conn, Some(2)).await.unwrap();
     for table in [
         "partners",
         "events",
@@ -162,6 +163,49 @@ async fn rollback_restores_the_initial_tables_and_reapplies() {
     Migrator::up(&db.conn, None).await.unwrap();
     assert!(table_exists(&db.conn, "outbox").await);
     assert!(!table_exists(&db.conn, "partners").await);
+}
+
+// --- Outbox rows have a trace context column ----------------------------------
+
+async fn column_exists(conn: &DatabaseConnection, table: &str, column: &str) -> bool {
+    count(
+        conn,
+        &format!(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_name = '{table}' AND column_name = '{column}'"
+        ),
+    )
+    .await
+        == 1
+}
+
+#[tokio::test]
+async fn trace_context_migration_round_trip_keeps_the_rows() {
+    let db = TestDb::new().await;
+    let event_id = insert_draft(&db.conn).await;
+    db.conn
+        .execute_unprepared(&format!(
+            "INSERT INTO outbox (event_id, type, version, payload, trace_context) \
+             VALUES ('{event_id}', 'EventUpdated', 2, '{{}}', '{{\"traceparent\":\"x\"}}')"
+        ))
+        .await
+        .unwrap();
+    assert!(column_exists(&db.conn, "outbox", "trace_context").await);
+
+    Migrator::down(&db.conn, Some(1)).await.unwrap();
+    assert!(!column_exists(&db.conn, "outbox", "trace_context").await);
+    assert_eq!(count(&db.conn, "SELECT count(*) FROM outbox").await, 1);
+
+    Migrator::up(&db.conn, None).await.unwrap();
+    assert!(column_exists(&db.conn, "outbox", "trace_context").await);
+    assert_eq!(
+        count(
+            &db.conn,
+            "SELECT count(*) FROM outbox WHERE trace_context IS NULL"
+        )
+        .await,
+        1
+    );
 }
 
 // --- Prices are positive integers in US dollars --------------------------------

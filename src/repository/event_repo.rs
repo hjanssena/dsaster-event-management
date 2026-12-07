@@ -11,10 +11,14 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use tracing::Span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+
 use crate::core::error::AppError;
 use crate::model::dtos::{EventDto, EventMessage};
 use crate::model::event::{self, EventStatus};
 use crate::model::{event_pricing_tier, idempotency_key, outbox};
+use crate::telemetry;
 
 /// Filters of the public list, combined with the visibility rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -240,11 +244,23 @@ pub(crate) async fn write_outbox<C: ConnectionTrait>(
         kind: Set(kind.to_string()),
         version: Set(event.version),
         payload: Set(payload),
+        trace_context: Set(current_trace_context()),
         ..Default::default()
     }
     .insert(conn)
     .await?;
     Ok(())
+}
+
+/// The W3C context of the current span as a JSON object of headers, so the relay
+/// can continue this trace when it sends the row (ADR-012). `None` outside a
+/// traced span.
+fn current_trace_context() -> Option<String> {
+    let headers = telemetry::trace_headers(&Span::current().context());
+    if headers.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&headers).ok()
 }
 
 /// The active zones of an event, in the order reads use.

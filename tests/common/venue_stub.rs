@@ -18,6 +18,8 @@ use uuid::Uuid;
 use eventManagement_api::config::{BreakerConfig, RetryConfig};
 use eventManagement_api::service::{HttpVenueClient, resilience::Resilience};
 
+pub use super::trace::TraceParent;
+
 const VENUE_FIXTURE: &str = include_str!("../fixtures/venue/venue.json");
 const MAP_FIXTURE: &str = include_str!("../fixtures/venue/map-v1.json");
 
@@ -61,6 +63,20 @@ impl Scripted {
 pub struct Received {
     pub path: String,
     pub authorization: Option<String>,
+    /// W3C trace context the client sent (ADR-012).
+    pub traceparent: Option<String>,
+    pub tracestate: Option<String>,
+}
+
+impl Received {
+    /// The parsed `traceparent`. Panics when it is missing or malformed.
+    pub fn trace_parent(&self) -> TraceParent {
+        TraceParent::parse(
+            self.traceparent
+                .as_deref()
+                .unwrap_or_else(|| panic!("no traceparent on {}", self.path)),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -202,12 +218,17 @@ pub fn test_breaker() -> BreakerConfig {
 
 /// Logs the request and answers the next scripted response, if any.
 async fn scripted_or_log(state: &StubState, path: String, headers: &HeaderMap) -> Option<Response> {
+    let header_value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
     state.received.lock().unwrap().push(Received {
         path,
-        authorization: headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
+        authorization: header_value(header::AUTHORIZATION.as_str()),
+        traceparent: header_value("traceparent"),
+        tracestate: header_value("tracestate"),
     });
     let next = state.scripted.lock().unwrap().pop_front();
     let scripted = next?;

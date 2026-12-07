@@ -65,6 +65,7 @@ erDiagram
         jsonb payload "Full Kafka message at commit time"
         timestamptz created_at "Transaction commit timestamp"
         timestamptz sent_at "Null until Kafka acks delivery"
+        text trace_context "W3C context of the writer, or null"
     }
 
     idempotency_keys {
@@ -177,6 +178,7 @@ Transactional outbox for `events.lifecycle` Kafka propagation (C6, ADR-004).
 | `payload` | `JSONB` | No | — | Full Kafka envelope (`type`, `event_id`, `version`, `occurred_at`, `event`) built at commit time |
 | `created_at` | `TIMESTAMPTZ` | No | `now()` | When the outbox row was written |
 | `sent_at` | `TIMESTAMPTZ` | Yes | `NULL` | Set only after Kafka confirms delivery |
+| `trace_context` | `TEXT` | Yes | `NULL` | W3C trace context of the request or publish job run that wrote the row, as a JSON object of headers (`{"traceparent": "...", "tracestate": "..."}`). The relay continues this trace when it sends the row (ADR-012). `NULL` for a row written outside a trace, and for rows written before migration `m20261202_000001_outbox_trace_context` |
 
 **Indexes:**
 - `idx_outbox_unsent` ON `outbox (id ASC) WHERE sent_at IS NULL` — fast batch polling for the outbox relay (`LIMIT OUTBOX_RELAY_BATCH_SIZE`).

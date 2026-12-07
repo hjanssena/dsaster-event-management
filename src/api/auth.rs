@@ -14,6 +14,7 @@ use axum::{
 
 use crate::AppState;
 use crate::core::error::AppError;
+use crate::metrics::AuthRejectionReason;
 use crate::service::Identity;
 
 /// Message of the `401` when no bearer token is sent.
@@ -31,8 +32,12 @@ impl FromRequestParts<AppState> for Authenticated {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = bearer_token(parts)
-            .ok_or_else(|| AppError::Unauthorized(MISSING_TOKEN_MESSAGE.to_string()))?;
+        let Some(token) = bearer_token(parts) else {
+            state
+                .auth_metrics
+                .record_rejected(AuthRejectionReason::Missing);
+            return Err(AppError::Unauthorized(MISSING_TOKEN_MESSAGE.to_string()));
+        };
         state.token_verifier.verify(token).map(Authenticated)
     }
 }

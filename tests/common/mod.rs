@@ -5,6 +5,9 @@ pub mod auth;
 pub mod db;
 pub mod fixtures;
 pub mod kafka;
+pub mod logs;
+pub mod otlp_stub;
+pub mod trace;
 pub mod venue_stub;
 
 use std::sync::Arc;
@@ -74,6 +77,7 @@ pub fn state_with_venue(
             venue_client(venue_url),
         )),
         token_verifier: auth::verifier(),
+        auth_metrics: eventManagement_api::metrics::AuthMetrics::noop(),
         ticket_db: None,
         search_db: None,
     }
