@@ -24,7 +24,7 @@ src/
 ├── lib.rs         # AppState and module exports
 ├── config.rs      # AppConfig::from_env(), the only place that reads env vars
 ├── db.rs          # db::connect: pool acquire timeout, UTC sessions, statement_timeout
-├── metrics.rs     # OTLP metric export: propagation health gauges, publish counter, /proc/self, service.info (ADR-012)
+├── metrics.rs     # OTLP metric export: propagation health, breaker/pool/rejection metrics, /proc/self, service.info (ADR-012)
 ├── telemetry.rs   # Subscriber: JSON or text lines on stdout, LOG_LEVEL filter, trace ids, OTLP span export (ADR-012)
 ├── openapi.rs     # ApiDoc: utoipa paths, schemas, Swagger UI
 ├── api/           # Axum handlers + utoipa::path annotations. No business logic.

@@ -6,5 +6,5 @@
 - [x] 4. `feat(NA): track database pool acquire timeouts and edit rejection metrics`
 - [x] 5. `feat(NA): track auth rejection metrics by reason and wire metrics in main`
 - [x] 6. `test(NA): add wire tests for dependency, pool, edit, and auth rejection metrics`
-- [ ] 7. `docs(NA): document dependency and rejection metrics in ADR-012`
-- [ ] 8. Verify `cargo fmt --all -- --check`, `cargo lint`, and `cargo test`
+- [x] 7. `docs(NA): document dependency and rejection metrics in ADR-012`
+- [x] 8. Verify `cargo fmt --all -- --check`, `cargo lint`, and `cargo test`
