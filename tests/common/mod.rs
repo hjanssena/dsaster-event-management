@@ -77,6 +77,7 @@ pub fn state_with_venue(
             venue_client(venue_url),
         )),
         token_verifier: auth::verifier(),
+        auth_metrics: eventManagement_api::metrics::AuthMetrics::noop(),
         ticket_db: None,
         search_db: None,
     }

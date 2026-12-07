@@ -21,6 +21,8 @@ pub struct AppState {
     pub event_service: Arc<service::EventService>,
     /// Verifies bearer tokens for the auth extractors (ADR-007).
     pub token_verifier: Arc<dyn service::TokenVerifier>,
+    /// Counts missing bearer tokens on protected endpoints (ADR-012).
+    pub auth_metrics: metrics::AuthMetrics,
     pub ticket_db: Option<DatabaseConnection>,
     pub search_db: Option<DatabaseConnection>,
 }
