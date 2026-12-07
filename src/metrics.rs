@@ -461,8 +461,23 @@ fn register_instruments(
         _ => None,
     };
 
+    let db_acquire_timeouts = meter
+        .u64_counter("db.pool.acquire_timeouts")
+        .with_unit("{timeout}")
+        .with_description("PostgreSQL connection pool acquire timeout errors")
+        .build();
+    let db_metrics = DbMetrics {
+        acquire_timeouts: Some(db_acquire_timeouts),
+    };
+
     // 1. Propagation health gauges — read together in one SQL query per export.
-    let cache = Arc::new(PropagationCache::new(repo, visibility_lead_days, runtime));
+    let cache_repo =
+        PropagationRepository::with_metrics(repo.connection().clone(), db_metrics.clone());
+    let cache = Arc::new(PropagationCache::new(
+        cache_repo,
+        visibility_lead_days,
+        runtime,
+    ));
 
     let unsent_cache = Arc::clone(&cache);
     let _outbox_unsent = meter
@@ -582,12 +597,6 @@ fn register_instruments(
         })
         .build();
 
-    let db_acquire_timeouts = meter
-        .u64_counter("db.pool.acquire_timeouts")
-        .with_unit("{timeout}")
-        .with_description("PostgreSQL connection pool acquire timeout errors")
-        .build();
-
     // 7. Rejection counters — event edits and bearer authentication.
     let edits_rejected = meter
         .u64_counter("events.edits_rejected")
@@ -609,9 +618,7 @@ fn register_instruments(
             retries: Some(resilience_retries),
             breakers: Some(breakers),
         },
-        db: DbMetrics {
-            acquire_timeouts: Some(db_acquire_timeouts),
-        },
+        db: db_metrics,
         event: EventMetrics {
             edits_rejected: Some(edits_rejected),
         },

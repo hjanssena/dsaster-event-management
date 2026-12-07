@@ -57,6 +57,23 @@ impl AppError {
             retry_after: None,
         }
     }
+
+    /// Whether this error is a PostgreSQL connection pool acquire timeout
+    /// (`PoolTimedOut`), counted by `db.pool.acquire_timeouts` (ADR-012).
+    pub fn is_pool_acquire_timeout(&self) -> bool {
+        matches!(self, AppError::DatabaseError(err) if is_pool_acquire_timeout_db_err(err))
+    }
+}
+
+/// Whether `err` is a sqlx pool acquire timeout (`PoolTimedOut`), which SeaORM
+/// maps to `DbErr::ConnectionAcquire(ConnAcquireErr::Timeout)`.
+pub(crate) fn is_pool_acquire_timeout_db_err(err: &DbErr) -> bool {
+    matches!(
+        err,
+        DbErr::ConnectionAcquire(ConnAcquireErr::Timeout)
+            | DbErr::Query(RuntimeErr::SqlxError(sea_orm::sqlx::Error::PoolTimedOut))
+            | DbErr::Exec(RuntimeErr::SqlxError(sea_orm::sqlx::Error::PoolTimedOut))
+    )
 }
 
 /// Whether a database error means the database could not answer in time or could not
@@ -236,9 +253,29 @@ mod tests {
     #[tokio::test]
     async fn pool_timeout_is_503() {
         let err = DbErr::ConnectionAcquire(ConnAcquireErr::Timeout);
-        let (status, _, body) = parts(AppError::DatabaseError(err)).await;
+        let app_err = AppError::DatabaseError(err);
+        assert!(app_err.is_pool_acquire_timeout());
+        let (status, _, body) = parts(app_err).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"], "Service temporarily unavailable");
+    }
+
+    #[test]
+    fn pool_acquire_timeout_classification_distinguishes_other_db_errors() {
+        let sqlx_query_timeout = AppError::DatabaseError(DbErr::Query(RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::PoolTimedOut,
+        )));
+        let sqlx_exec_timeout = AppError::DatabaseError(DbErr::Exec(RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::PoolTimedOut,
+        )));
+        assert!(sqlx_query_timeout.is_pool_acquire_timeout());
+        assert!(sqlx_exec_timeout.is_pool_acquire_timeout());
+        assert!(!AppError::DatabaseError(pg_query_error("57014")).is_pool_acquire_timeout());
+        assert!(
+            !AppError::DatabaseError(DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed))
+                .is_pool_acquire_timeout()
+        );
+        assert!(!AppError::service_unavailable("down").is_pool_acquire_timeout());
     }
 
     #[tokio::test]

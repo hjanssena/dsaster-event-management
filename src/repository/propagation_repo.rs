@@ -9,6 +9,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::core::error::AppError;
+use crate::metrics::DbMetrics;
 use crate::model::{event, outbox};
 use crate::repository::event_repo::{active_zones, write_outbox};
 use crate::service::event_publisher::EventPublisher;
@@ -46,11 +47,18 @@ pub struct PropagationHealth {
 #[derive(Clone)]
 pub struct PropagationRepository {
     db: DatabaseConnection,
+    metrics: DbMetrics,
 }
 
 impl PropagationRepository {
     pub fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self::with_metrics(db, DbMetrics::noop())
+    }
+
+    /// Like [`PropagationRepository::new`], counting pool acquire timeouts via
+    /// `metrics` (ADR-012).
+    pub fn with_metrics(db: DatabaseConnection, metrics: DbMetrics) -> Self {
+        Self { db, metrics }
     }
 
     /// The underlying database connection pool, used by metrics to read
@@ -59,10 +67,26 @@ impl PropagationRepository {
         &self.db
     }
 
+    fn observe_db<T>(&self, result: Result<T, AppError>) -> Result<T, AppError> {
+        if let Err(err) = &result
+            && err.is_pool_acquire_timeout()
+        {
+            self.metrics.record_acquire_timeout();
+        }
+        result
+    }
+
     /// Publishes one `Scheduled` event whose visibility moment has passed, in its
     /// own transaction with its `EventPublished` outbox row, and returns its id.
     /// `None` when no event is due. Concurrent callers skip each other's rows.
     pub async fn publish_next_due(
+        &self,
+        visibility_lead_days: u32,
+    ) -> Result<Option<Uuid>, AppError> {
+        self.observe_db(self.publish_next_due_inner(visibility_lead_days).await)
+    }
+
+    async fn publish_next_due_inner(
         &self,
         visibility_lead_days: u32,
     ) -> Result<Option<Uuid>, AppError> {
@@ -112,14 +136,23 @@ impl PropagationRepository {
                 "DELETE FROM idempotency_keys WHERE created_at < now() - make_interval(hours => $1)",
                 [ttl_hours.into()],
             ))
-            .await?;
-        Ok(result.rows_affected())
+            .await
+            .map_err(AppError::from);
+        self.observe_db(result).map(|r| r.rows_affected())
     }
 
     /// One relay run in one transaction (ADR-009): take the relay lock or do
     /// nothing; send up to `batch_size` unsent rows in `id` order, stopping at the
     /// first failure; mark the acknowledged rows sent; commit.
     pub async fn relay_batch(
+        &self,
+        batch_size: u32,
+        publisher: &dyn EventPublisher,
+    ) -> Result<RelayRun, AppError> {
+        self.observe_db(self.relay_batch_inner(batch_size, publisher).await)
+    }
+
+    async fn relay_batch_inner(
         &self,
         batch_size: u32,
         publisher: &dyn EventPublisher,
@@ -178,6 +211,13 @@ impl PropagationRepository {
 
     /// Reads the three propagation health gauges in a single SQL query (ADR-012).
     pub async fn health_snapshot(
+        &self,
+        visibility_lead_days: u32,
+    ) -> Result<PropagationHealth, AppError> {
+        self.observe_db(self.health_snapshot_inner(visibility_lead_days).await)
+    }
+
+    async fn health_snapshot_inner(
         &self,
         visibility_lead_days: u32,
     ) -> Result<PropagationHealth, AppError> {
